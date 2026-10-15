@@ -7,16 +7,16 @@ major() { echo "${1%%.*}"; }
 # ---- detection ------------------------------------------------------------
 agp_version() {
   grep -rhoE "(com\.android\.(application|library)['\"]?\)? version ['\"]?|com\.android\.tools\.build:gradle:|^(agp|androidGradlePlugin|android-gradle-plugin|androidGradle) *= *['\"])[0-9]+\.[0-9]+(\.[0-9]+)?" \
-    --include='*.gradle' --include='*.gradle.kts' --include='*.toml' --include='*.properties' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1
+    --include='*.gradle' --include='*.gradle.kts' --include='*.toml' --include='*.properties' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1 || true
 }
 kotlin_version() {
   grep -rhoE "(org\.jetbrains\.kotlin\.(android|jvm|plugin\.compose)['\"]?\)? version ['\"]?|kotlin-gradle-plugin:|^kotlin *= *['\"]|kotlin_version *= *['\"])[0-9]+\.[0-9]+(\.[0-9]+)?" \
-    --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1
+    --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1 || true
 }
 uses_kotlin() { grep -rqE "org\.jetbrains\.kotlin|kotlin\(\"android\"\)|kotlin-android" --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$1" 2>/dev/null; }
-wrapper_version() { local p="$1/gradle/wrapper/gradle-wrapper.properties"; [[ -f "$p" ]] && sed -n 's/^distributionUrl=.*gradle-\([0-9.]*\)-\(bin\|all\)\.zip.*/\1/p' "$p" | head -1; }
+wrapper_version() { local p="$1/gradle/wrapper/gradle-wrapper.properties"; [[ -f "$p" ]] && sed -n 's/^distributionUrl=.*gradle-\([0-9.]*\)-\(bin\|all\)\.zip.*/\1/p' "$p" | head -1 || true; }
 compile_sdk() {
-  grep -rhoE "(compileSdk(Version)?\s*(=|\()?\s*|compileSdk(Version)? )['\"]?(android-)?[0-9]{2}" --include='*.gradle' --include='*.gradle.kts' "$1" 2>/dev/null | grep -oE '[0-9]{2}$' | sort -n | tail -1
+  grep -rhoE "(compileSdk(Version)?\s*(=|\()?\s*|compileSdk(Version)? |release\()['\"]?(android-)?[0-9]{2}" --include='*.gradle' --include='*.gradle.kts' "$1" 2>/dev/null | grep -oE '[0-9]{2}$' | sort -n | tail -1 || true
 }
 
 # Minimum Gradle for an AGP version (from the AGP compatibility table) and the max that is known safe.
@@ -57,7 +57,7 @@ use_jdk() {
 }
 
 # ---- Android SDK ----------------------------------------------------------
-sdkmanager_bin() { ls "$SDK"/cmdline-tools/latest/bin/sdkmanager "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1; }
+sdkmanager_bin() { ls "$SDK"/cmdline-tools/latest/bin/sdkmanager "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true; }
 accept_licenses() { local s; s="$(sdkmanager_bin)"; [[ -n "$s" ]] && yes 2>/dev/null | "$s" --licenses >/dev/null 2>&1 || true; }
 ensure_sdk_package() {
   local pkg="$1" dir="$SDK/${1//;//}"; [[ -d "$dir" ]] && return 0
@@ -102,14 +102,16 @@ GRADLE_BIN=""; GRADLE_VER=""; JDK_VER=""; AGP=""
 resolve_gradle() {
   local root="$1"
   AGP="$(agp_version "$root")"
-  if [[ -z "$AGP" ]] && grep -rqE "com\.android\.application|android\.application" --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$root"; then
+  # Only plain native projects get default plugin versions; RN/Flutter/Capacitor/Cordova supply AGP via their own Gradle plugins.
+  if [[ -z "$AGP" && "${TYPE:-gradle}" == gradle ]] && ! grep -rqE "com\.android\.tools\.build:gradle" --include='*.gradle' --include='*.gradle.kts' "$root" && grep -rqE "com\.android\.application|android\.application" --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$root"; then
     AGP="$(inject_defaults "$root" | tail -1)"
   fi
   local kt; kt="$(kotlin_version "$root")"
   local wv; wv="$(wrapper_version "$root")"
   local min max; min="$(gradle_min_for_agp "$AGP")"; max="$(gradle_max_for_agp "$AGP")"
   local why
-  if [[ -n "$wv" ]] && ver_ge "$wv" "$min" && ver_ge "$max" "$wv"; then GRADLE_VER="$wv"; why="from the project's Gradle wrapper"
+  if [[ -z "$AGP" && -n "$wv" ]]; then GRADLE_VER="$wv"; why="from the project's Gradle wrapper (AGP version is managed by the framework)"
+  elif [[ -n "$wv" ]] && ver_ge "$wv" "$min" && ver_ge "$max" "$wv"; then GRADLE_VER="$wv"; why="from the project's Gradle wrapper"
   elif [[ -n "$wv" ]]; then GRADLE_VER="$(gradle_pick_for_agp "$AGP")"; why="the wrapper asks for $wv, which does not work with AGP $AGP"
   else GRADLE_VER="$(gradle_pick_for_agp "$AGP")"; why="no Gradle wrapper; matched to AGP ${AGP:-default}"; fi
   JDK_VER="$(jdk_for "$AGP" "$GRADLE_VER")"

@@ -72,17 +72,18 @@ for m in app_modules:
                 for t, n in re.findall(r'<(string|color|dimen|style|integer|bool|array|string-array|plurals)\s+name="([^"]+)"', read(os.path.join(d, f))):
                     k = {"string-array": "array", "plurals": "plurals"}.get(t, t)
                     res_names.setdefault(k, set()).add(n.replace(".", "_"))
-if app_modules:
+LIB_RES = re.compile(r"^(abc_|mtrl_|material_|design_|m3_|notification_|ic_launcher|exo_|common_google|googleg_|com_facebook|rn_|catalyst_|redbox_|splashscreen)")
+if app_modules and os.environ.get("TYPE", "gradle") == "gradle":
     missing = set()
     for p in sources:
         for k, n in re.findall(r"(?<![\w.])R\.(layout|drawable|mipmap|string|color|menu|raw)\.(\w+)", read(p)):
-            if n not in res_names.get(k, set()):
+            if n not in res_names.get(k, set()) and not LIB_RES.match(n):
                 missing.add((rel(p), k, n))
     for p in walk((".xml",)):
         if not any(p.startswith(m) for m in app_modules):
             continue
         for k, n in re.findall(r"@(layout|drawable|mipmap|string|color|menu)/(\w+)", read(p)):
-            if n not in res_names.get(k, set()) and not (k == "mipmap" and n.startswith("ic_launcher")):
+            if n not in res_names.get(k, set()) and not LIB_RES.match(n):
                 missing.add((rel(p), k, n))
     for f, k, n in sorted(missing)[:20]:
         issues.append(f"{f}: refers to {k} resource '{n}', which was not found in res/.")

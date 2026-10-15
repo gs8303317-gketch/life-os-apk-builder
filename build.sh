@@ -65,7 +65,7 @@ elif find_script >/dev/null; then TYPE=script
 elif [[ -f package.json ]] && has_script build && ! [[ -f dist/index.html || -f build/index.html ]]; then TYPE=web-build
 elif find_web_root >/dev/null; then TYPE=web
 else echo "Could not detect the project type. Supported: Gradle (Kotlin/Java), build_apk.sh script, Flutter, React Native/Expo, Capacitor, Cordova/Ionic, HTML/CSS/JS, React/Vite." >&2; exit 2; fi
-log "Detected project type: $TYPE"; meta project_type "$TYPE"
+export TYPE; log "Detected project type: $TYPE"; meta project_type "$TYPE"
 
 # We sign every APK ourselves, so drop project release signing configs (they usually need missing keys).
 INIT_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"; mkdir -p "$INIT_DIR"
