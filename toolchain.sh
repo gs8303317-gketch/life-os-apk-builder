@@ -163,7 +163,7 @@ retry_fix() {
     for v in $(grep -oE "Build Tools revision [0-9.]+" "$l" | grep -oE '[0-9.]+$' | sort -u); do ensure_sdk_package "build-tools;$v"; done
     for v in $(grep -oE "NDK .*[0-9]+\.[0-9]+\.[0-9]+" "$l" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u); do ensure_sdk_package "ndk;$v"; done
     echo "sdk.dir=$SDK" > "$root/local.properties"; return 0; fi
-  if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Daemon .*disappeared|Expiring Daemon|Gradle build daemon disappeared' "$l" && ! applied memory; then
+  if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Daemon .*disappeared|Expiring Daemon|Gradle build daemon disappeared|garbage collector is thrashing|daemon has been stopped|Killed' "$l" && ! applied memory; then
     mark memory; log "Fix: giving Gradle more memory"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx2g\norg.gradle.workers.max=2\n' >> "$root/gradle.properties"; return 0; fi
   if grep -qE 'SigningConfig|signing config|Keystore file .* not found|keystore.*(not found|was tampered)|validateSigning' "$l" && ! applied nosign; then
     mark nosign; log "Fix: removing the project's own signing setup (Life OS signs the APK)"
@@ -185,7 +185,10 @@ GR
     mark kotlin; log "Fix: suppressing Kotlin/Compose version-compatibility checks"
     printf '\nkotlin.suppressKotlinVersionCompatibilityCheck=true\nandroid.suppressUnsupportedCompileSdk=36\n' >> "$root/gradle.properties"; return 0; fi
   # Unknown setup failure: one clean attempt with refreshed dependencies and without the configuration cache.
+  # Unknown setup failure: generic fallbacks, one at a time.
   if ! applied clean; then mark clean; log "Fix: clean retry with refreshed dependencies"; EXTRA_ARGS="--refresh-dependencies --no-configuration-cache --no-build-cache"; return 0; fi
+  if ! applied memory; then mark memory; log "Fix: giving Gradle more memory"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\n' >> "$root/gradle.properties"; return 0; fi
+  for c in 21 17; do if [[ "$c" != "$JDK_VER" ]] && ! applied "jdk-$c" && [[ -n "$(jdk_home "$c")" ]]; then mark "jdk-$c"; log "Fix: trying JDK $c"; JDK_VER="$c"; use_jdk "$c"; return 0; fi; done
   return 1
 }
 
