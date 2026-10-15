@@ -66,14 +66,31 @@ elif find_web_root >/dev/null; then TYPE=web
 else echo "Could not detect the project type. Supported: Gradle (Kotlin/Java), build_apk.sh script, Flutter, React Native/Expo, Capacitor, Cordova/Ionic, HTML/CSS/JS, React/Vite." >&2; exit 2; fi
 log "Detected project type: $TYPE"; meta project_type "$TYPE"
 
+# We sign every APK ourselves, so drop project release signing configs (they usually need missing keys).
+INIT_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"; mkdir -p "$INIT_DIR"
+cat > "$INIT_DIR/lifeos-unsigned-release.gradle" <<'GR'
+allprojects {
+  pluginManager.withPlugin("com.android.application") {
+    extensions.getByName("androidComponents").finalizeDsl { ext ->
+      def rel = ext.buildTypes.findByName("release")
+      if (rel != null) rel.signingConfig = null
+    }
+  }
+}
+GR
+trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle"' EXIT
+
 gradle_cmd() {
   local root="$1"; shift
   if [[ -f "$root/gradlew" ]]; then chmod +x "$root/gradlew"; (cd "$root" && ./gradlew --no-daemon "$@")
-  elif command -v gradle >/dev/null; then (cd "$root" && gradle --no-daemon "$@")
+  elif command -v gradle >/dev/null && [[ ! -f "$root/gradle/wrapper/gradle-wrapper.properties" ]]; then (cd "$root" && gradle --no-daemon "$@")
   else
-    log "No gradlew found; downloading Gradle 8.10.2"
-    curl -fsSL -o "$WORK/gradle.zip" https://services.gradle.org/distributions/gradle-8.10.2-bin.zip
-    unzip -q "$WORK/gradle.zip" -d "$WORK"; (cd "$root" && "$WORK/gradle-8.10.2/bin/gradle" --no-daemon "$@")
+    # No wrapper script: use the version from gradle-wrapper.properties when present.
+    local url="https://services.gradle.org/distributions/gradle-8.10.2-bin.zip" props="$root/gradle/wrapper/gradle-wrapper.properties"
+    if [[ -f "$props" ]]; then local u; u="$(sed -n 's/^distributionUrl=//p' "$props" | sed 's#\\:#:#g' | tr -d '\r')"; [[ "$u" =~ ^https://services\.gradle\.org/distributions/gradle-[0-9.]+-(bin|all)\.zip$ ]] && url="$u"; fi
+    log "No gradlew found; using $(basename "$url")"
+    curl -fsSL -o "$WORK/gradle.zip" "$url"
+    unzip -q "$WORK/gradle.zip" -d "$WORK/gradle-dist"; (cd "$root" && "$(ls -d "$WORK"/gradle-dist/gradle-*)/bin/gradle" --no-daemon "$@")
   fi
 }
 pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-; }
