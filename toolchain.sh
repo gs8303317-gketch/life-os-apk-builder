@@ -140,26 +140,56 @@ run_gradle() {
   return "${PIPESTATUS[0]}"
 }
 
-# Known toolchain failures -> adjust once and retry.
+# Compiler errors in the app's own code: never retried, never "fixed" by the builder.
+is_code_error() {
+  grep -qE '^e: .+:[0-9]+:[0-9]+ |\.(java|kt):[0-9]+: error:|\.dart:[0-9]+:[0-9]+: Error:|error TS[0-9]+:|AAPT: error:|Android resource linking failed|Unresolved reference|Compilation error\. See log' "$WORK/gradle.log"
+}
+APPLIED=" "
+applied() { [[ "$APPLIED" == *" $1 "* ]]; }
+mark() { APPLIED+="$1 "; }
+
+# Self-heal: pick the next fix for a toolchain/setup failure. Each fix is used at most once.
 retry_fix() {
   local root="$1" l="$WORK/gradle.log" v
-  if v="$(grep -oE 'Minimum supported Gradle version is [0-9.]+' "$l" | grep -oE '[0-9.]+$' | head -1)" && [[ -n "$v" ]]; then
-    log "Retry: Gradle $v is required"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
-  if grep -qE 'Unsupported class file major version|requires Java [0-9]+|Android Gradle plugin requires Java [0-9]+|incompatible with Java|Could not determine java version' "$l"; then
-    v="$(grep -oE 'requires Java [0-9]+' "$l" | grep -oE '[0-9]+' | head -1)"; [[ -n "$v" ]] || { [[ "$JDK_VER" == 17 ]] && v=21 || v=17; }
-    log "Retry: switching to JDK $v"; JDK_VER="$v"; use_jdk "$v"; return 0; fi
-  if grep -qE "Failed to find (target with hash string|Platform SDK|Build Tools)|failed to find target|SDK location not found|not accepted the license|licen[cs]es? .*not.*accepted" "$l"; then
-    log "Retry: installing missing Android SDK packages"; accept_licenses
+  v="$(grep -oE 'Minimum supported Gradle version is [0-9.]+' "$l" | grep -oE '[0-9.]+$' | head -1 || true)"
+  if [[ -n "$v" ]] && ! applied "gradle-$v"; then mark "gradle-$v"; log "Fix: the project needs Gradle $v"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
+  if grep -qE 'Unsupported class file major version|requires Java [0-9]+|Android Gradle plugin requires Java|incompatible with Java|Could not determine java version|invalid source release|release version [0-9]+ not supported' "$l"; then
+    v="$(grep -oE 'requires Java [0-9]+' "$l" | grep -oE '[0-9]+' | head -1 || true)"
+    for c in $v 21 17 11; do if [[ "$c" != "$JDK_VER" ]] && ! applied "jdk-$c" && [[ -n "$(jdk_home "$c")" ]]; then mark "jdk-$c"; log "Fix: switching to JDK $c"; JDK_VER="$c"; use_jdk "$c"; return 0; fi; done
+  fi
+  if grep -qE "Failed to find (target with hash string|Platform SDK|Build Tools)|failed to find target|SDK location not found|not accepted the license|licen[cs]es? .*not.*accepted|NDK .*not (installed|configured)|CMake .*not found" "$l" && ! applied sdk; then
+    mark sdk; log "Fix: installing missing Android SDK packages and accepting licences"; accept_licenses
     for v in $(grep -oE "android-[0-9]{2}" "$l" | sort -u); do ensure_sdk_package "platforms;$v"; done
     for v in $(grep -oE "Build Tools revision [0-9.]+" "$l" | grep -oE '[0-9.]+$' | sort -u); do ensure_sdk_package "build-tools;$v"; done
-    [[ -f "$root/local.properties" ]] || echo "sdk.dir=$SDK" > "$root/local.properties"; return 0; fi
-  if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Daemon .*disappeared|Expiring Daemon' "$l"; then
-    log "Retry: more memory for Gradle"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx2g\n' >> "$root/gradle.properties"; return 0; fi
-  if grep -qE 'Unsupported Gradle|is incompatible with Gradle|was compiled with an incompatible version|No signature of method|Could not find method .* for arguments' "$l" && [[ "$GRADLE_VER" != "$(gradle_pick_for_agp "$AGP")" ]]; then
-    v="$(gradle_pick_for_agp "$AGP")"; log "Retry: Gradle $v to match AGP ${AGP:-default}"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
+    for v in $(grep -oE "NDK .*[0-9]+\.[0-9]+\.[0-9]+" "$l" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u); do ensure_sdk_package "ndk;$v"; done
+    echo "sdk.dir=$SDK" > "$root/local.properties"; return 0; fi
+  if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Daemon .*disappeared|Expiring Daemon|Gradle build daemon disappeared' "$l" && ! applied memory; then
+    mark memory; log "Fix: giving Gradle more memory"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx2g\norg.gradle.workers.max=2\n' >> "$root/gradle.properties"; return 0; fi
+  if grep -qE 'SigningConfig|signing config|Keystore file .* not found|keystore.*(not found|was tampered)|validateSigning' "$l" && ! applied nosign; then
+    mark nosign; log "Fix: removing the project's own signing setup (Life OS signs the APK)"
+    sed -i -E '/^\s*signingConfig\s*(=)?\s*signingConfigs\./d' $(find "$root" -name 'build.gradle*' -not -path '*/build/*') 2>/dev/null || true; return 0; fi
+  if grep -qE 'Could not (resolve|GET|HEAD|download)|Read timed out|Connection reset|Received status code (5[0-9]{2}|429)|Could not find [a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+' "$l" && ! applied mirrors; then
+    mark mirrors; log "Fix: adding fallback Maven repositories and refreshing dependencies"
+    cat > "$INIT_DIR/lifeos-mirrors.gradle" <<'GR'
+def extra = { r -> r.google(); r.mavenCentral(); r.maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }; r.maven { url "https://jitpack.io" }; r.gradlePluginPortal() }
+settingsEvaluated { s -> s.pluginManagement.repositories(extra); try { s.dependencyResolutionManagement.repositories(extra) } catch (ignored) {} }
+allprojects { buildscript.repositories(extra); try { repositories(extra) } catch (ignored) {} }
+GR
+    EXTRA_ARGS="--refresh-dependencies"; return 0; fi
+  if grep -qE 'Unsupported Gradle|is incompatible with Gradle|was compiled with an incompatible version|No signature of method|Could not find method .* for arguments|Could not get unknown property|has been removed|is not supported by this version|API .* is obsolete|Unable to load class' "$l"; then
+    for v in "$(gradle_pick_for_agp "$AGP")" "$(gradle_min_for_agp "$AGP")" 8.10.2 8.14.3; do
+      if [[ "$v" != "$GRADLE_VER" ]] && ! applied "gradle-$v"; then mark "gradle-$v"; log "Fix: trying Gradle $v (matches AGP ${AGP:-default})"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
+    done
+  fi
+  if grep -qE "Kotlin.*(incompatible|Incompatible)|Module was compiled with an incompatible version of Kotlin|kotlin.*metadata.*version" "$l" && ! applied kotlin; then
+    mark kotlin; log "Fix: suppressing Kotlin/Compose version-compatibility checks"
+    printf '\nkotlin.suppressKotlinVersionCompatibilityCheck=true\nandroid.suppressUnsupportedCompileSdk=36\n' >> "$root/gradle.properties"; return 0; fi
+  # Unknown setup failure: one clean attempt with refreshed dependencies and without the configuration cache.
+  if ! applied clean; then mark clean; log "Fix: clean retry with refreshed dependencies"; EXTRA_ARGS="--refresh-dependencies --no-configuration-cache --no-build-cache"; return 0; fi
   return 1
 }
 
+EXTRA_ARGS=""
 gradle_release() {
   local root; root="$(cd "$1" && pwd)"
   [[ -f "$root/local.properties" ]] || echo "sdk.dir=$SDK" > "$root/local.properties"
@@ -167,12 +197,19 @@ gradle_release() {
   resolve_gradle "$root" || return 1
   use_jdk "$JDK_VER"
   prepare_sdk "$root"
-  if ! run_gradle "$root" assembleRelease; then
-    retry_fix "$root" || return 1
-    log "Retrying the build once with the adjusted toolchain"
-    meta retried "yes"
-    run_gradle "$root" assembleRelease || return 1
-  fi
+  local attempt=1 max=4
+  while true; do
+    log "ATTEMPT $attempt/$max: Gradle $GRADLE_VER, JDK $JDK_VER${EXTRA_ARGS:+, $EXTRA_ARGS}"
+    # shellcheck disable=SC2086
+    if run_gradle "$root" assembleRelease $EXTRA_ARGS; then break; fi
+    meta attempts "$attempt"
+    if is_code_error; then log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code, so it will not retry."; meta failure_kind code; return 1; fi
+    if (( attempt >= max )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
+    if ! retry_fix "$root"; then log "STOP: no further automatic fix is known for this error."; return 1; fi
+    attempt=$((attempt + 1))
+  done
+  meta attempts "$attempt"
+  meta toolchain "AGP ${AGP:-?} · Gradle $GRADLE_VER · JDK $JDK_VER"
   BUILT="$(pick_apk "$root")"; [[ -n "$BUILT" ]] || { echo "ERROR: Gradle finished but no release APK was found" >&2; return 1; }
 }
 

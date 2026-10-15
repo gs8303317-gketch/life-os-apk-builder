@@ -79,7 +79,7 @@ allprojects {
   }
 }
 GR
-trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle"' EXIT
+trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle"' EXIT
 
 source "$TOOLS_DIR/toolchain.sh"
 pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-; }
