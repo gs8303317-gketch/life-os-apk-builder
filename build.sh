@@ -80,18 +80,33 @@ allprojects {
 GR
 trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle"' EXIT
 
+# Gradle version that matches the Android Gradle Plugin (AGP) declared by the project.
+agp_version() {
+  grep -rhoE "(com\.android\.(application|library)['\"]?\)? version ['\"]?|com\.android\.tools\.build:gradle:|^agp *= *['\"])[0-9]+\.[0-9]+(\.[0-9]+)?" \
+    --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' | head -1
+}
+gradle_for_agp() {
+  case "$1" in
+    7.0*) echo 7.0.2;; 7.1*) echo 7.2;; 7.2*) echo 7.3.3;; 7.3*) echo 7.4.2;; 7.4*) echo 7.6.4;;
+    8.0*|8.1*) echo 8.0.2;; 8.2*) echo 8.2.1;; 8.3*) echo 8.4;; 8.4*) echo 8.6;; 8.5*|8.6*) echo 8.7;;
+    8.7*) echo 8.9;; 8.8*) echo 8.10.2;; 8.9*|8.10*) echo 8.11.1;; 8.1[1-3]*) echo 8.13;;
+    9.0*) echo 9.1.0;; 9.*) echo 9.3.1;; *) echo 8.10.2;;
+  esac
+}
 gradle_cmd() {
   local root="$1"; shift
-  if [[ -f "$root/gradlew" ]]; then chmod +x "$root/gradlew"; (cd "$root" && ./gradlew --no-daemon "$@")
-  elif command -v gradle >/dev/null && [[ ! -f "$root/gradle/wrapper/gradle-wrapper.properties" ]]; then (cd "$root" && gradle --no-daemon "$@")
-  else
-    # No wrapper script: use the version from gradle-wrapper.properties when present.
-    local url="https://services.gradle.org/distributions/gradle-8.10.2-bin.zip" props="$root/gradle/wrapper/gradle-wrapper.properties"
-    if [[ -f "$props" ]]; then local u; u="$(sed -n 's/^distributionUrl=//p' "$props" | sed 's#\\:#:#g' | tr -d '\r')"; [[ "$u" =~ ^https://services\.gradle\.org/distributions/gradle-[0-9.]+-(bin|all)\.zip$ ]] && url="$u"; fi
-    log "No gradlew found; using $(basename "$url")"
-    curl -fsSL -o "$WORK/gradle.zip" "$url"
-    unzip -q "$WORK/gradle.zip" -d "$WORK/gradle-dist"; (cd "$root" && "$(ls -d "$WORK"/gradle-dist/gradle-*)/bin/gradle" --no-daemon "$@")
+  if [[ -f "$root/gradlew" ]]; then chmod +x "$root/gradlew"; (cd "$root" && ./gradlew --no-daemon "$@"); return; fi
+  # No wrapper script: wrapper properties, else the version matching AGP. Never the runner's system Gradle.
+  local url="" props="$root/gradle/wrapper/gradle-wrapper.properties" agp
+  if [[ -f "$props" ]]; then local u; u="$(sed -n 's/^distributionUrl=//p' "$props" | sed 's#\\:#:#g' | tr -d '\r')"; [[ "$u" =~ ^https://services\.gradle\.org/distributions/gradle-[0-9.]+-(bin|all)\.zip$ ]] && url="$u"; fi
+  if [[ -z "$url" ]]; then
+    agp="$(agp_version "$root")"
+    url="https://services.gradle.org/distributions/gradle-$(gradle_for_agp "$agp")-bin.zip"
+    log "Android Gradle Plugin ${agp:-not found}; no Gradle wrapper"
   fi
+  log "Using $(basename "$url" -bin.zip)"
+  curl -fsSL -o "$WORK/gradle.zip" "$url"
+  unzip -q "$WORK/gradle.zip" -d "$WORK/gradle-dist"; (cd "$root" && "$(ls -d "$WORK"/gradle-dist/gradle-*)/bin/gradle" --no-daemon "$@")
 }
 pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-; }
 gradle_release() {

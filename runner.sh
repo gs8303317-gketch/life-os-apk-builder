@@ -10,6 +10,9 @@ call() { curl -fsS --retry 3 -X POST "$API" -H "Authorization: Bearer $BUILDER_S
 scrub() { local t; t="$(cat)"; for s in "${SECRETS[@]}" "$BUILDER_SECRET"; do [[ -n "$s" ]] && t="${t//"$s"/***}"; done; printf '%s' "$t" | sed -E 's#(X-Amz-[A-Za-z]+=)[^& ]+#\1***#g'; }
 finish() {
   local status="$1" error="${2:-}"
+  # Full scrubbed log to R2 (best effort), then status with a short tail.
+  local log_url; log_url="$(jq -n --arg id "$BUILD_ID" '{action:"log_url",build_id:$id}' | call 2>/dev/null | jq -r '.url // empty')"
+  if [[ -n "$log_url" && -f "$LOG" ]]; then scrub < "$LOG" > "$LOG.clean"; curl -fsS --retry 2 -X PUT -H "Content-Type: text/plain; charset=utf-8" -T "$LOG.clean" "$log_url" >/dev/null || true; fi
   local tail_txt; tail_txt="$(tail -c 12000 "$LOG" 2>/dev/null | scrub)"
   jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
     --arg pt "${project_type:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg size "${APK_SIZE:-0}" \
@@ -34,7 +37,7 @@ curl -fsS --retry 3 -o "$JOB/source.zip" "$(get .source_url)" || fail "Could not
 unset START
 
 export OUT_META="$JOB/meta"
-if bash "$(dirname "$0")/build.sh" "$JOB/source.zip" "$JOB/app.apk" >> "$LOG" 2>&1; then
+if bash "$(dirname "$0")/build.sh" "$JOB/source.zip" "$JOB/app.apk" 2>&1 | tee -a "$LOG"; [[ ${PIPESTATUS[0]} -eq 0 ]]; then
   set -a; source "$OUT_META"; set +a
   APK_SIZE="$(stat -c %s "$JOB/app.apk")"
   # Need a fresh upload URL (builds can outlast the first one).
