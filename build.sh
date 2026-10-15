@@ -9,7 +9,8 @@ SRC_ZIP="$1"; OUT_APK="$2"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"; [[ -d "$SDK" ]] || { echo "Android SDK not found" >&2; exit 1; }
 export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK"
 WORK="$(mktemp -d)"; SRC="$WORK/src"; mkdir -p "$SRC"
-meta() { [[ -n "${OUT_META:-}" ]] && echo "$1=$2" >> "$OUT_META" || true; }
+TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+meta() { [[ -n "${OUT_META:-}" ]] && printf '%s=%q\n' "$1" "$2" >> "$OUT_META" || true; }
 log() { echo "==> $*"; }
 
 log "Unpacking source"
@@ -80,40 +81,8 @@ allprojects {
 GR
 trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle"' EXIT
 
-# Gradle version that matches the Android Gradle Plugin (AGP) declared by the project.
-agp_version() {
-  grep -rhoE "(com\.android\.(application|library)['\"]?\)? version ['\"]?|com\.android\.tools\.build:gradle:|^agp *= *['\"])[0-9]+\.[0-9]+(\.[0-9]+)?" \
-    --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$1" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' | head -1
-}
-gradle_for_agp() {
-  case "$1" in
-    7.0*) echo 7.0.2;; 7.1*) echo 7.2;; 7.2*) echo 7.3.3;; 7.3*) echo 7.4.2;; 7.4*) echo 7.6.4;;
-    8.0*|8.1*) echo 8.0.2;; 8.2*) echo 8.2.1;; 8.3*) echo 8.4;; 8.4*) echo 8.6;; 8.5*|8.6*) echo 8.7;;
-    8.7*) echo 8.9;; 8.8*) echo 8.10.2;; 8.9*|8.10*) echo 8.11.1;; 8.1[1-3]*) echo 8.13;;
-    9.0*) echo 9.1.0;; 9.*) echo 9.3.1;; *) echo 8.10.2;;
-  esac
-}
-gradle_cmd() {
-  local root="$1"; shift
-  if [[ -f "$root/gradlew" ]]; then chmod +x "$root/gradlew"; (cd "$root" && ./gradlew --no-daemon "$@"); return; fi
-  # No wrapper script: wrapper properties, else the version matching AGP. Never the runner's system Gradle.
-  local url="" props="$root/gradle/wrapper/gradle-wrapper.properties" agp
-  if [[ -f "$props" ]]; then local u; u="$(sed -n 's/^distributionUrl=//p' "$props" | sed 's#\\:#:#g' | tr -d '\r')"; [[ "$u" =~ ^https://services\.gradle\.org/distributions/gradle-[0-9.]+-(bin|all)\.zip$ ]] && url="$u"; fi
-  if [[ -z "$url" ]]; then
-    agp="$(agp_version "$root")"
-    url="https://services.gradle.org/distributions/gradle-$(gradle_for_agp "$agp")-bin.zip"
-    log "Android Gradle Plugin ${agp:-not found}; no Gradle wrapper"
-  fi
-  log "Using $(basename "$url" -bin.zip)"
-  curl -fsSL -o "$WORK/gradle.zip" "$url"
-  unzip -q "$WORK/gradle.zip" -d "$WORK/gradle-dist"; (cd "$root" && "$(ls -d "$WORK"/gradle-dist/gradle-*)/bin/gradle" --no-daemon "$@")
-}
+source "$TOOLS_DIR/toolchain.sh"
 pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-; }
-gradle_release() {
-  local root="$1"; [[ -f "$root/local.properties" ]] || echo "sdk.dir=$SDK" > "$root/local.properties"
-  gradle_cmd "$root" assembleRelease
-  BUILT="$(pick_apk "$root")"; [[ -n "$BUILT" ]] || { echo "Gradle finished but no release APK was found" >&2; exit 1; }
-}
 wrap_web() {
   local web; web="$(cd "$1" && pwd)"; local name="${APP_NAME:-My App}"
   local slug; slug="$(echo "$name" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-20)"; [[ "$slug" =~ ^[a-z] ]] || slug="app$slug"
@@ -129,24 +98,33 @@ wrap_web() {
 BUILT=""
 case "$TYPE" in
   flutter)
-    command -v flutter >/dev/null || { log "Installing Flutter"; git clone -q --depth 1 -b stable https://github.com/flutter/flutter.git "$WORK/flutter"; export PATH="$WORK/flutter/bin:$PATH"; }
+    FV="$(flutter_version)"; log "Flutter $FV"
+    if ! command -v flutter >/dev/null || [[ "$FV" != stable ]]; then
+      FDIR="$HOME/.cache/lifeos-flutter/$FV"
+      [[ -x "$FDIR/bin/flutter" ]] || git clone -q --depth 1 -b "$FV" https://github.com/flutter/flutter.git "$FDIR" || { log "Flutter $FV not found; using stable"; FDIR="$HOME/.cache/lifeos-flutter/stable"; [[ -x "$FDIR/bin/flutter" ]] || git clone -q --depth 1 -b stable https://github.com/flutter/flutter.git "$FDIR"; }
+      export PATH="$FDIR/bin:$PATH"
+    fi
+    accept_licenses; use_jdk 17
     flutter --version; flutter pub get
     [[ -d android ]] || flutter create --platforms=android .
     flutter build apk --release
     BUILT="build/app/outputs/flutter-apk/app-release.apk";;
   capacitor)
+    use_project_node
     npm_install
     if has_script build; then npm run build; fi
     [[ -d android ]] || npx cap add android
     npx cap sync android
     gradle_release android;;
   cordova)
+    use_project_node
     npm_install || true
     if command -v ionic >/dev/null || has_dep @ionic/cli; then :; fi
     npx --yes cordova@12 platform add android || true
     npx --yes cordova@12 build android --release -- --packageType=apk
     BUILT="$(pick_apk platforms/android)";;
   react-native)
+    use_project_node
     npm_install
     if has_dep expo && [[ ! -f android/gradlew ]]; then npx expo prebuild --platform android --no-install; fi
     gradle_release android;;
@@ -159,6 +137,7 @@ case "$TYPE" in
     BUILT="$(find . -name '*.apk' -newer "$s" -not -path '*/build/*' | head -1)"
     [[ -n "$BUILT" ]] || BUILT="$(find . -name '*.apk' | head -1)";;
   web-build)
+    use_project_node
     npm_install; npm run build
     wrap_web "$(find_web_root)";;
   web) wrap_web "$(find_web_root)";;
