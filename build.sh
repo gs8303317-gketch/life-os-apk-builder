@@ -141,6 +141,12 @@ esac
 log "Built $BUILT"
 
 BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)"
+# Projects that set the version outside Gradle (custom scripts): raise versionCode in the built APK itself.
+VC0="$("$BT/aapt2" dump badging "$BUILT" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1 || true)"
+if [[ -n "$VC0" && "$VC0" -lt "$MIN_VC" ]]; then
+  log "Raising versionCode from $VC0 to $MIN_VC so this APK installs over the previous one"
+  python3 "$TOOLS_DIR/set_version_code.py" "$BUILT" "$WORK/versioned.apk" "$MIN_VC" && BUILT="$WORK/versioned.apk"
+fi
 log "Signing with $(basename "$BT") build tools"
 "$BT/zipalign" -f -p 4 "$BUILT" "$WORK/aligned.apk"
 "$BT/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_STORE_PASS --key-pass env:KS_KEY_PASS --out "$OUT_APK" "$WORK/aligned.apk"
@@ -151,6 +157,6 @@ VN="$("$BT/aapt2" dump badging "$OUT_APK" 2>/dev/null | sed -n "s/.*versionName=
 meta version_name "$VN"
 VC="$("$BT/aapt2" dump badging "$OUT_APK" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1 || true)"
 meta version_code "$VC"
-[[ -n "$VC" && "$VC" -lt "$MIN_VC" ]] && log "Note: versionCode $VC is lower than $MIN_VC; this project sets its version outside Gradle, so it may not install over the previous APK."
+[[ -n "$VC" && "$VC" -lt "$MIN_VC" ]] && log "Note: versionCode $VC is lower than $MIN_VC, so it may not install over the previous APK."
 log "Signed APK ready ($(du -h "$OUT_APK" | cut -f1)), certificate SHA-256 $CERT"
 rm -rf "$WORK"
