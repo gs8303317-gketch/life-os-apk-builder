@@ -139,19 +139,25 @@ flutter_android_gradle_fix() {   # Gradle/AGP/JDK fixes inside android/
 }
 FLAGS=" "; applied_flag() { [[ "$FLAGS" == *" $1"* ]] && echo yes || echo no; }
 
+flutter_version_heal() {   # Dart/Flutter version mismatch with pubspec -> switch Flutter (returns 1 if not applicable)
+  grep -qE "version solving failed|requires SDK version|The current Dart SDK|null safety|SDK version solving" "$STEP_LOG" || return 1
+  if grep -qE "<3\.0\.0|<2\.[0-9]+|null safety" "$STEP_LOG" && [[ "$FLUTTER_TRIED" != *" 3.7.12 "* ]]; then log "Fix: pubspec needs Dart 2; using Flutter 3.7.12 (last Dart 2 release, temporary toolchain)"; use_flutter 3.7.12; return; fi
+  log "Fix: the Dart/Flutter version does not match pubspec; trying another Flutter version"; next_flutter
+}
 build_flutter() {
   local want; want="$(flutter_version)"; log "Flutter version requested: $want"
   use_flutter "$want" || next_flutter || return 1
   accept_licenses; use_jdk 17; JDK_VER_FL=17; flutter config --jdk-dir="$JAVA_HOME" >/dev/null 2>&1 || true
-  [[ -d android ]] || { log "No android/ folder; creating the Android platform files"; flutter create --platforms=android . >/dev/null; }
-  [[ -f android/local.properties ]] || printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$SDK" "$(dirname "$(dirname "$(command -v flutter)")")" > android/local.properties
   local i n=6
   for ((i=1; i<=n; i++)); do
     attempt_log "$i" "$n" flutter "pub get + build apk"
+    if [[ ! -d android ]]; then
+      log "No android/ folder; creating the Android platform files (temporary copy)"
+      if ! run_step 10m flutter create --platforms=android .; then rm -rf android; flutter_version_heal && continue; break; fi
+    fi
+    printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$SDK" "$(dirname "$(dirname "$(command -v flutter)")")" > android/local.properties
     if ! run_step 15m flutter pub get; then
-      if grep -qE "version solving failed|requires SDK version|The current Dart SDK version is|null safety" "$STEP_LOG"; then
-        if grep -qE "<3\.0\.0|null safety" "$STEP_LOG" && [[ "$FLUTTER_TRIED" != *" 3.7.12 "* ]]; then log "Fix: pubspec needs Dart 2; using Flutter 3.7.12 (last Dart 2 release)"; use_flutter 3.7.12 || break; continue; fi
-        log "Fix: the Dart/Flutter version does not match pubspec; trying another Flutter version"; next_flutter || break; continue; fi
+      flutter_version_heal && continue
       log "Fix: repairing the pub cache"; flutter pub cache repair >/dev/null 2>&1 || true; continue
     fi
     if run_step 40m flutter build apk --release; then BUILT="build/app/outputs/flutter-apk/app-release.apk"; return 0; fi
