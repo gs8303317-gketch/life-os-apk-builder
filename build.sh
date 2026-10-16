@@ -35,6 +35,8 @@ while true; do
   SRC="${entries[0]}"
 done
 cd "$SRC"
+# Apps assembled from pasted code: add missing standard Gradle files (this temporary copy only).
+if [[ -f .lifeos-paste.json ]]; then python3 "$TOOLS_DIR/scaffold.py" . || log "Could not create the standard files"; fi
 
 has_dep() { [[ -f package.json ]] && node -e 'const p=require("./package.json");const d={...p.dependencies,...p.devDependencies};process.exit(process.argv.slice(1).some(n=>n in d)?0:1)' "$@"; }
 has_script() { [[ -f package.json ]] && node -e 'const p=require("./package.json");process.exit(p.scripts&&p.scripts[process.argv[1]]?0:1)' "$1"; }
