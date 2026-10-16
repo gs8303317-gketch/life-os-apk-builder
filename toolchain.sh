@@ -218,8 +218,22 @@ gradle_release() {
     # shellcheck disable=SC2086
     if run_gradle "$root" assembleRelease $EXTRA_ARGS; then break; fi
     meta attempts "$attempt"
-    if is_code_error; then log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code, so it will not retry."; meta failure_kind code; return 1; fi
-    if (( attempt >= max )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
+    if is_code_error; then
+      # Small, unambiguous slips (extra }, smart quotes, copy leftovers…) are fixed in this temporary copy only, then built once more.
+      if [[ -z "${AUTOFIX_TRIED:-}" ]]; then
+        AUTOFIX_TRIED=1; AUTOFIX_BACKUP="$WORK/autofix-originals"
+        log "Compile errors found. Checking for small mistakes that are safe to fix in the build copy only"
+        if python3 "$TOOLS_DIR/autofix.py" "$root" "$AUTOFIX_BACKUP"; then
+          log "Building again with the auto-fixes"; AUTOFIX_ACTIVE=1; attempt=$((attempt + 1)); continue
+        fi
+        log "No safe automatic fix found"
+      elif [[ -n "${AUTOFIX_ACTIVE:-}" ]]; then
+        python3 "$TOOLS_DIR/autofix.py" --revert "$root" "$AUTOFIX_BACKUP"; AUTOFIX_ACTIVE=""
+        log "AUTO-FIX REVERTED: the auto-fixes did not make the code compile, so the original files were put back. The errors need a real fix."
+      fi
+      log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code beyond safe small fixes, so it will not retry."; meta failure_kind code; return 1
+    fi
+    if (( attempt >= max + ${AUTOFIX_TRIED:-0} )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
     if ! retry_fix "$root"; then log "STOP: no further automatic fix is known for this error."; return 1; fi
     attempt=$((attempt + 1))
   done
