@@ -50,7 +50,7 @@ for m in app_modules:
     build_text = "".join(read(os.path.join(m, f)) for f in ("build.gradle", "build.gradle.kts"))
     if re.search(r"com\.google\.gms\.google-services|google\.services|googleServices", build_text) and not any(
         os.path.exists(os.path.join(m, p, "google-services.json")) for p in ("", "src/main", "src/release")):
-        (notes if re.search(r"MissingGoogleServicesStrategy\.(WARN|IGNORE)", build_text) else issues).append(f"{rel(m) or '.'}: the Google Services (Firebase) plugin is applied but google-services.json is missing. Add it from the Firebase console.")
+        (notes if re.search(r"MissingGoogleServicesStrategy\.(WARN|IGNORE)|servicesJSON|file\(['\"]google-services\.json", build_text) else issues).append(f"{rel(m) or '.'}: the Google Services (Firebase) plugin is applied but google-services.json is missing. Add it from the Firebase console.")
 if os.path.exists(os.path.join(root, "gradlew")) and not os.path.exists(os.path.join(root, "gradle", "wrapper", "gradle-wrapper.jar")):
     notes.append("gradlew exists but gradle/wrapper/gradle-wrapper.jar is missing; the builder will provide Gradle itself.")
 

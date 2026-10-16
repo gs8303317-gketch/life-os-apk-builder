@@ -82,6 +82,7 @@ GR
 trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle"' EXIT
 
 source "$TOOLS_DIR/toolchain.sh"
+source "$TOOLS_DIR/selfheal.sh"
 pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-; }
 wrap_web() {
   local web; web="$(cd "$1" && pwd)"; local name="${APP_NAME:-My App}"
@@ -89,7 +90,7 @@ wrap_web() {
   local appid="${APP_PACKAGE:-com.lifeos.$slug}"
   log "Wrapping web app with Capacitor as $appid"
   local cap="$WORK/cap"; mkdir -p "$cap"; cp -r "$web" "$cap/www"
-  (cd "$cap" && npm init -y >/dev/null && npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 >/dev/null \
+  (cd "$cap" && npm init -y >/dev/null && net_retry npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 >/dev/null \
     && node -e 'require("fs").writeFileSync("capacitor.config.json",JSON.stringify({appId:process.argv[1],appName:process.argv[2],webDir:"www"},null,2))' "$appid" "$name" \
     && npx cap add android && npx cap sync android)
   gradle_release "$cap/android"
@@ -97,37 +98,10 @@ wrap_web() {
 
 BUILT=""
 case "$TYPE" in
-  flutter)
-    FV="$(flutter_version)"; log "Flutter $FV"
-    if ! command -v flutter >/dev/null || [[ "$FV" != stable ]]; then
-      FDIR="$HOME/.cache/lifeos-flutter/$FV"
-      [[ -x "$FDIR/bin/flutter" ]] || git clone -q --depth 1 -b "$FV" https://github.com/flutter/flutter.git "$FDIR" || { log "Flutter $FV not found; using stable"; FDIR="$HOME/.cache/lifeos-flutter/stable"; [[ -x "$FDIR/bin/flutter" ]] || git clone -q --depth 1 -b stable https://github.com/flutter/flutter.git "$FDIR"; }
-      export PATH="$FDIR/bin:$PATH"
-    fi
-    accept_licenses; use_jdk 17
-    flutter --version; flutter pub get
-    [[ -d android ]] || flutter create --platforms=android .
-    flutter build apk --release
-    BUILT="build/app/outputs/flutter-apk/app-release.apk";;
-  capacitor)
-    use_project_node
-    npm_install
-    if has_script build; then npm run build; fi
-    [[ -d android ]] || npx cap add android
-    npx cap sync android
-    gradle_release android;;
-  cordova)
-    use_project_node
-    npm_install || true
-    if command -v ionic >/dev/null || has_dep @ionic/cli; then :; fi
-    npx --yes cordova@12 platform add android || true
-    npx --yes cordova@12 build android --release -- --packageType=apk
-    BUILT="$(pick_apk platforms/android)";;
-  react-native)
-    use_project_node
-    npm_install
-    if has_dep expo && [[ ! -f android/gradlew ]]; then npx expo prebuild --platform android --no-install; fi
-    gradle_release android;;
+  flutter) build_flutter;;
+  capacitor) build_capacitor;;
+  cordova) build_cordova;;
+  react-native) build_react_native;;
   gradle) gradle_release "$(find_gradle_root)";;
   script)
     s="$(find_script)"; chmod +x "$s"
@@ -137,8 +111,7 @@ case "$TYPE" in
     BUILT="$(find . -name '*.apk' -newer "$s" -not -path '*/build/*' | head -1)"
     [[ -n "$BUILT" ]] || BUILT="$(find . -name '*.apk' | head -1)";;
   web-build)
-    use_project_node
-    npm_install; npm run build
+    use_project_node; js_install; js_build
     wrap_web "$(find_web_root)";;
   web) wrap_web "$(find_web_root)";;
 esac
