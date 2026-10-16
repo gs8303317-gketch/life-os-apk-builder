@@ -141,6 +141,9 @@ FLAGS=" "; applied_flag() { [[ "$FLAGS" == *" $1"* ]] && echo yes || echo no; }
 
 flutter_version_heal() {   # Dart/Flutter version mismatch with pubspec -> switch Flutter (returns 1 if not applicable)
   grep -qE "version solving failed|requires SDK version|The current Dart SDK|null safety|SDK version solving" "$STEP_LOG" || return 1
+  if [[ "$FLUTTER_TRIED" == *" 3.7.12 " ]] && grep -qE "requires SDK version >=[0-9.]+ <2\.(1[0-8]|[0-9])\." "$STEP_LOG" && [[ "$(applied_flag dartcap)" == no ]]; then
+    FLAGS+=" dartcap"; sed -i -E "s/^(\s*sdk:\s*['\"]?>=\s*[0-9.]+)\s*<\s*[0-9.]+(['\"]?)/\1 <3.0.0\2/" pubspec.yaml
+    log "Fix: pubspec allows only Dart older than 2.12; widening the SDK upper bound to <3.0.0 (temporary copy). The code keeps its old language version."; return 0; fi
   if grep -qE "<3\.0\.0|<2\.[0-9]+|null safety" "$STEP_LOG" && [[ "$FLUTTER_TRIED" != *" 3.7.12 "* ]]; then log "Fix: pubspec needs Dart 2; using Flutter 3.7.12 (last Dart 2 release, temporary toolchain)"; use_flutter 3.7.12; return; fi
   log "Fix: the Dart/Flutter version does not match pubspec; trying another Flutter version"; next_flutter
 }
