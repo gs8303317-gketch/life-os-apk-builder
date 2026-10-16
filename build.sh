@@ -58,7 +58,8 @@ find_web_root() {
 npm_install() { if [[ -f package-lock.json ]]; then npm ci --no-audit --no-fund; elif [[ -f yarn.lock ]]; then npx --yes yarn install --frozen-lockfile; elif [[ -f pnpm-lock.yaml ]]; then npx --yes pnpm install --frozen-lockfile; else npm install --no-audit --no-fund; fi; }
 
 TYPE=""
-if [[ -f pubspec.yaml ]]; then TYPE=flutter
+if [[ -f .lifeos-webapp.json ]]; then TYPE=webapp
+elif [[ -f pubspec.yaml ]]; then TYPE=flutter
 elif has_dep @capacitor/android || ls capacitor.config.* >/dev/null 2>&1; then TYPE=capacitor
 elif [[ -f config.xml ]] && grep -q 'cordova' config.xml package.json 2>/dev/null; then TYPE=cordova
 elif has_dep react-native expo; then TYPE=react-native
@@ -124,12 +125,15 @@ pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' |
 wrap_web() {
   local web; web="$(cd "$1" && pwd)"; local name="${APP_NAME:-My App}"
   local slug; slug="$(echo "$name" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-20)"; [[ "$slug" =~ ^[a-z] ]] || slug="app$slug"
-  local appid="${APP_PACKAGE:-com.lifeos.$slug}"
+  local appid="${LIFEOS_PACKAGE:-${APP_PACKAGE:-com.lifeos.$slug}}"
   log "Wrapping web app with Capacitor as $appid"
   local cap="$WORK/cap"; mkdir -p "$cap"; cp -r "$web" "$cap/www"
+  local cfg="${WEBAPP_CONFIG:-}"; [[ -n "$cfg" ]] && rm -f "$cap/www/.lifeos-webapp.json"
+  local bg=""; [[ -n "$cfg" ]] && bg="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("background",""))' "$cfg")"
   (cd "$cap" && npm init -y >/dev/null && net_retry npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 >/dev/null \
-    && node -e 'require("fs").writeFileSync("capacitor.config.json",JSON.stringify({appId:process.argv[1],appName:process.argv[2],webDir:"www"},null,2))' "$appid" "$name" \
+    && node -e 'const c={appId:process.argv[1],appName:process.argv[2],webDir:"www"};if(/^#[0-9a-f]{6}$/i.test(process.argv[3]||""))c.backgroundColor=process.argv[3];require("fs").writeFileSync("capacitor.config.json",JSON.stringify(c,null,2))' "$appid" "$name" "$bg" \
     && npx cap add android && npx cap sync android)
+  if [[ -n "$cfg" ]]; then python3 "$TOOLS_DIR/webapp.py" "$cap/android" "$cfg"; fi
   GENERATED_ANDROID=1 gradle_release "$cap/android"
 }
 
@@ -151,6 +155,10 @@ case "$TYPE" in
     use_project_node; js_install; js_build
     wrap_web "$(find_web_root)";;
   web) wrap_web "$(find_web_root)";;
+  webapp)
+    cp .lifeos-webapp.json "$WORK/webapp.json"
+    log "Packaging the live web app (all files bundled for offline use)"
+    WEBAPP_CONFIG="$WORK/webapp.json" wrap_web .;;
 esac
 [[ -f "$BUILT" ]] || { echo "Build finished but no APK was found" >&2; exit 1; }
 log "Built $BUILT"
