@@ -156,7 +156,7 @@ mark() { APPLIED+="$1 "; }
 # Self-heal: pick the next fix for a toolchain/setup failure. Each fix is used at most once.
 retry_fix() {
   local root="$1" l="$WORK/gradle.log" v
-  v="$(grep -oE 'Minimum supported Gradle version is [0-9.]+' "$l" | grep -oE '[0-9.]+$' | head -1 || true)"
+  v="$(grep -oE 'Minimum supported Gradle version is [0-9]+(\.[0-9]+)*' "$l" | grep -oE '[0-9]+(\.[0-9]+)*$' | head -1 || true)"
   if [[ -n "$v" ]] && ! applied "gradle-$v"; then mark "gradle-$v"; log "Fix: the project needs Gradle $v"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
   if grep -qE 'Unsupported class file major version|requires Java [0-9]+|Android Gradle plugin requires Java|incompatible with Java|Could not determine java version|invalid source release|release version [0-9]+ not supported' "$l"; then
     v="$(grep -oE 'requires Java [0-9]+' "$l" | grep -oE '[0-9]+' | head -1 || true)"
@@ -165,7 +165,7 @@ retry_fix() {
   if grep -qE "Failed to find (target with hash string|Platform SDK|Build Tools)|failed to find target|SDK location not found|not accepted the license|licen[cs]es? .*not.*accepted|NDK .*not (installed|configured)|CMake .*not found" "$l" && ! applied sdk; then
     mark sdk; log "Fix: installing missing Android SDK packages and accepting licences"; accept_licenses
     for v in $(grep -oE "android-[0-9]{2}" "$l" | sort -u); do ensure_sdk_package "platforms;$v"; done
-    for v in $(grep -oE "Build Tools revision [0-9.]+" "$l" | grep -oE '[0-9.]+$' | sort -u); do ensure_sdk_package "build-tools;$v"; done
+    for v in $(grep -oE "Build Tools revision [0-9]+(\.[0-9]+)*" "$l" | grep -oE '[0-9]+(\.[0-9]+)*$' | sort -u); do ensure_sdk_package "build-tools;$v"; done
     for v in $(grep -oE "NDK .*[0-9]+\.[0-9]+\.[0-9]+" "$l" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u); do ensure_sdk_package "ndk;$v"; done
     echo "sdk.dir=$SDK" > "$root/local.properties"; return 0; fi
   if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Daemon .*disappeared|Expiring Daemon|Gradle build daemon disappeared|garbage collector is thrashing|daemon has been stopped|Killed' "$l" && ! applied memory; then

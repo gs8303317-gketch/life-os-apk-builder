@@ -127,7 +127,7 @@ bump_min_sdk() {
 }
 flutter_android_gradle_fix() {   # Gradle/AGP/JDK fixes inside android/
   local l="$STEP_LOG" v p=android/gradle/wrapper/gradle-wrapper.properties
-  v="$(grep -oE 'Minimum supported Gradle version is [0-9.]+' "$l" | grep -oE '[0-9.]+$' | head -1 || true)"
+  v="$(grep -oE 'Minimum supported Gradle version is [0-9]+(\.[0-9]+)*' "$l" | grep -oE '[0-9]+(\.[0-9]+)*$' | head -1 || true)"
   if [[ -n "$v" && -f "$p" ]]; then sed -i "s#distributionUrl=.*#distributionUrl=https\\\\://services.gradle.org/distributions/gradle-$v-all.zip#" "$p"; log "Fix: android/ Gradle wrapper set to $v"; return 0; fi
   if grep -qE "Unsupported class file major version|incompatible with Java|requires Java [0-9]+|Could not open .*class file" "$l"; then
     local agp; agp="$(agp_version android)"
