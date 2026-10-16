@@ -93,7 +93,7 @@ wrap_web() {
   (cd "$cap" && npm init -y >/dev/null && net_retry npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 >/dev/null \
     && node -e 'require("fs").writeFileSync("capacitor.config.json",JSON.stringify({appId:process.argv[1],appName:process.argv[2],webDir:"www"},null,2))' "$appid" "$name" \
     && npx cap add android && npx cap sync android)
-  gradle_release "$cap/android"
+  GENERATED_ANDROID=1 gradle_release "$cap/android"
 }
 
 BUILT=""

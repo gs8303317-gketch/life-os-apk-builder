@@ -15,7 +15,7 @@ finish() {
   if [[ -n "$log_url" && -f "$LOG" ]]; then scrub < "$LOG" > "$LOG.clean"; curl -fsS --retry 2 -X PUT -H "Content-Type: text/plain; charset=utf-8" -T "$LOG.clean" "$log_url" >/dev/null || true; fi
   local tail_txt; tail_txt="$(tail -c 12000 "$LOG" 2>/dev/null | scrub)"
   jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
-    --arg pt "${project_type:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg tc "${toolchain:-}" --arg att "${attempts:-1}" --arg size "${APK_SIZE:-0}" \
+    --arg pt "${project_type:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg tc "${toolchain:-}" --arg att "$(( ${attempts:-1} + ${extra_attempts:-0} ))" --arg size "${APK_SIZE:-0}" \
     '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,toolchain:$tc,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber)}' | call >/dev/null || true
 }
 fail() { echo "ERROR: $1" >> "$LOG"; finish failed "$1"; exit 1; }
