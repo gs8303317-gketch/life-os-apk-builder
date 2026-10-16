@@ -209,6 +209,10 @@ gradle_release() {
   local root; root="$(cd "$1" && pwd)"
   [[ -f "$root/local.properties" ]] || echo "sdk.dir=$SDK" > "$root/local.properties"
   python3 "$TOOLS_DIR/preflight.py" "$root" || true
+  if [[ -n "${LIFEOS_LABEL:-}${LIFEOS_ICON:-}" ]]; then
+    [[ -n "${LIFEOS_ICON:-}" ]] && { python3 -c 'import PIL' 2>/dev/null || pip install -q --user pillow >/dev/null 2>&1 || true; }
+    python3 "$TOOLS_DIR/details.py" "$root" || log "App details: could not apply the name or icon"
+  fi
   resolve_gradle "$root" || return 1
   use_jdk "$JDK_VER"
   prepare_sdk "$root"

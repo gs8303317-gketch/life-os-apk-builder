@@ -103,7 +103,20 @@ allprojects {
 }
 GR
 log "Version code for this build: at least $MIN_VC"
-trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle" "$INIT_DIR/lifeos-version.gradle"' EXIT
+# Package id chosen in Life OS: applicationId set in memory for this build only.
+if [[ "${LIFEOS_PACKAGE:-}" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ ]]; then
+  cat > "$INIT_DIR/lifeos-package.gradle" <<GR
+allprojects {
+  pluginManager.withPlugin("com.android.application") {
+    def setId = { ext -> ext.defaultConfig.applicationId = "${LIFEOS_PACKAGE}"; println "Life OS package id: ${LIFEOS_PACKAGE}" }
+    def ac = extensions.findByName("androidComponents")
+    if (ac != null) ac.finalizeDsl { ext -> setId(ext) } else afterEvaluate { setId(extensions.getByName("android")) }
+  }
+}
+GR
+  log "App details: package id $LIFEOS_PACKAGE (build copy only)"
+fi
+trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle" "$INIT_DIR/lifeos-version.gradle" "$INIT_DIR/lifeos-package.gradle"' EXIT
 
 source "$TOOLS_DIR/toolchain.sh"
 source "$TOOLS_DIR/selfheal.sh"

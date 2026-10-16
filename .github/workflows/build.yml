@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
@@ -50,6 +50,89 @@ jobs:
           BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
           BUILD_ID: ${{ inputs.build_id }}
         run: bash runner.sh
+      # Launch test on an emulator. Builder-side problems never fail the build: retry once, else "skipped".
+      - name: Enable KVM
+        if: success() && env.LIFEOS_SMOKE_APK != ''
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Cache test device
+        if: success() && env.LIFEOS_SMOKE_APK != ''
+        id: avd-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: lifeos-avd-30-x86_64-v1
+      - name: Create test device snapshot
+        if: success() && env.LIFEOS_SMOKE_APK != '' && steps.avd-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: echo "Snapshot ready"
+      - name: Launch test
+        id: smoke1
+        if: success() && env.LIFEOS_SMOKE_APK != ''
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
+          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
+          BUILD_ID: ${{ inputs.build_id }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash smoke.sh
+      - name: Launch test (retry)
+        id: smoke2
+        if: always() && env.LIFEOS_SMOKE_APK != '' && steps.smoke1.outcome == 'failure' && hashFiles(format('{0}/smoke/reported', runner.temp)) == ''
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
+          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
+          BUILD_ID: ${{ inputs.build_id }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: true
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash smoke.sh
+      - name: Report launch test skipped
+        if: always() && env.LIFEOS_SMOKE_APK != ''
+        env:
+          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
+          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          [[ -f "$RUNNER_TEMP/smoke/reported" ]] && exit 0
+          jq -n --arg id "$BUILD_ID" '{action:"smoke",build_id:$id,result:"skipped",detail:"The test device did not start. This is not a problem with your app."}' |
+            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
+      - name: Keep launch test files
+        if: always() && env.LIFEOS_SMOKE_APK != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-test
+          path: |
+            ${{ runner.temp }}/smoke/launch.png
+            ${{ runner.temp }}/smoke/logcat.txt
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Report failure
         if: failure() || cancelled()
         env:
