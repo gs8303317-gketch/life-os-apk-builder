@@ -79,7 +79,29 @@ allprojects {
   }
 }
 GR
-trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle"' EXIT
+# Auto version: versionCode = max(project's own, last Life OS build + 1) so updates install over the old APK.
+# Applied only to the build in memory (Gradle init script); the project files are not changed.
+MIN_VC="${LIFEOS_MIN_VERSION_CODE:-1}"; [[ "$MIN_VC" =~ ^[0-9]{1,10}$ ]] || MIN_VC=1
+cat > "$INIT_DIR/lifeos-version.gradle" <<GR
+def lifeosMinCode = ${MIN_VC}
+allprojects {
+  pluginManager.withPlugin("com.android.application") {
+    def bump = { ext ->
+      def dc = ext.defaultConfig
+      int code = Math.max((dc.versionCode ?: 1) as int, lifeosMinCode)
+      ext.productFlavors.each { f -> if (f.versionCode != null) code = Math.max(code, f.versionCode as int) }
+      dc.versionCode = code
+      ext.productFlavors.each { f -> if (f.versionCode != null) f.versionCode = code }
+      if (!dc.versionName) dc.versionName = "1.0"
+      println "Life OS version: versionCode " + code + ", versionName " + dc.versionName
+    }
+    def ac = extensions.findByName("androidComponents")
+    if (ac != null) ac.finalizeDsl { ext -> bump(ext) } else afterEvaluate { bump(extensions.getByName("android")) }
+  }
+}
+GR
+log "Version code for this build: at least $MIN_VC"
+trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle" "$INIT_DIR/lifeos-version.gradle"' EXIT
 
 source "$TOOLS_DIR/toolchain.sh"
 source "$TOOLS_DIR/selfheal.sh"
@@ -127,5 +149,8 @@ CERT="$("$BT/apksigner" verify --print-certs "$OUT_APK" | sed -n 's/.*certificat
 meta cert_sha256 "$CERT"
 VN="$("$BT/aapt2" dump badging "$OUT_APK" 2>/dev/null | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1 || true)"
 meta version_name "$VN"
+VC="$("$BT/aapt2" dump badging "$OUT_APK" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1 || true)"
+meta version_code "$VC"
+[[ -n "$VC" && "$VC" -lt "$MIN_VC" ]] && log "Note: versionCode $VC is lower than $MIN_VC; this project sets its version outside Gradle, so it may not install over the previous APK."
 log "Signed APK ready ($(du -h "$OUT_APK" | cut -f1)), certificate SHA-256 $CERT"
 rm -rf "$WORK"
