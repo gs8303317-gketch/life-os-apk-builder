@@ -190,6 +190,13 @@ GR
     mark kotlin; log "Fix: suppressing Kotlin/Compose version-compatibility checks"
     printf '\nkotlin.suppressKotlinVersionCompatibilityCheck=true\nandroid.suppressUnsupportedCompileSdk=36\n' >> "$root/gradle.properties"; return 0; fi
   # Unknown setup failure: one clean attempt with refreshed dependencies and without the configuration cache.
+  # Builder-generated native project (expo prebuild / Capacitor wrap) missing template colours, e.g. splashscreen_background.
+  if [[ -n "${GENERATED_ANDROID:-}" ]] && grep -qE "resource color/[A-Za-z0-9_]+ .*not found" "$l" && ! applied colors; then
+    mark colors; local vals="$root/app/src/main/res/values/colors.xml" c
+    [[ -f "$vals" ]] || printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n</resources>\n' > "$vals"
+    for c in $(grep -oE "resource color/[A-Za-z0-9_]+ " "$l" | awk -F/ '{print $2}' | sort -u); do
+      grep -q "name=\"$c\"" "$vals" || sed -i "s#</resources>#  <color name=\"$c\">\#FFFFFF</color>\n</resources>#" "$vals"; done
+    log "Fix: the generated native project is missing template colours; adding defaults to generated colors.xml (temporary copy)"; return 0; fi
   # Unknown setup failure: generic fallbacks, one at a time.
   if ! applied clean; then mark clean; log "Fix: clean retry with refreshed dependencies"; EXTRA_ARGS="--refresh-dependencies --no-configuration-cache --no-build-cache"; return 0; fi
   if ! applied memory; then mark memory; log "Fix: giving Gradle more memory"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\n' >> "$root/gradle.properties"; return 0; fi
