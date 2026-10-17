@@ -19,7 +19,9 @@ echo "Package $PKG, launch activity ${ACT:-none}"
 adb wait-for-device || exit 3
 for i in $(seq 1 60); do [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break; sleep 3; done
 adb shell input keyevent 82 >/dev/null 2>&1 || true
-INST="$(timeout 180 adb install -r -t -g "$LIFEOS_SMOKE_APK" 2>&1)"; echo "$INST"
+# Bigger APKs take longer to copy onto the test device: 3 minutes plus about 1 second per 2 MB.
+INSTALL_S=$(( 180 + $(stat -c %s "$LIFEOS_SMOKE_APK") / 2097152 ))
+INST="$(timeout "$INSTALL_S" adb install -r -t -g "$LIFEOS_SMOKE_APK" 2>&1)"; echo "$INST"
 if ! grep -q Success <<<"$INST"; then
   if grep -qE "NO_MATCHING_ABIS|INSTALL_FAILED_OLDER_SDK|INSTALL_PARSE_FAILED|INSTALL_FAILED_MISSING_SHARED_LIBRARY" <<<"$INST"; then
     report skipped "The test device could not install this APK ($(grep -oE 'INSTALL_[A-Z_]+' <<<"$INST" | head -1)). This is a limit of the test, not a build error."; exit 0

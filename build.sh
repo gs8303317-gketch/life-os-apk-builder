@@ -16,17 +16,26 @@ log() { echo "==> $*"; }
 log "Unpacking source"
 python3 - "$SRC_ZIP" "$SRC" <<'PY'
 import sys, zipfile, os, stat
-z = zipfile.ZipFile(sys.argv[1]); dest = os.path.realpath(sys.argv[2]); total = 0
+import shutil
+z = zipfile.ZipFile(sys.argv[1]); dest = os.path.realpath(sys.argv[2])
+# The only size limit is the build machine's disk: the unpacked files plus room for the build itself.
+GB = 1024**3
+unpacked = sum(i.file_size for i in z.infolist())
+free = shutil.disk_usage(dest).free + (os.path.getsize(sys.argv[1]) if os.environ.get("LIFEOS_DELETE_ZIP") else 0)
+need = unpacked + max(4 * GB, unpacked)
+print(f"==> Project unpacks to {unpacked / GB:.2f} GB; {free / GB:.1f} GB free on the build machine")
+if need > free:
+    raise SystemExit(f"==> TOO BIG: This project needs about {need / GB:.1f} GB of space to build (its files unpack to {unpacked / GB:.1f} GB), but the build machine has {free / GB:.1f} GB. Remove files the app does not need (for example build folders, node_modules or large videos) and try again.")
 for i in z.infolist():
     p = os.path.realpath(os.path.join(dest, i.filename))
     if not p.startswith(dest + os.sep) and p != dest: raise SystemExit(f"Unsafe path in zip: {i.filename}")
     if stat.S_ISLNK(i.external_attr >> 16): continue
-    total += i.file_size
-    if total > 2 * 1024**3: raise SystemExit("Unzipped project is larger than 2 GB")
     z.extract(i, dest)
     mode = (i.external_attr >> 16) & 0o777
     if mode and not i.is_dir(): os.chmod(p, mode | 0o600)
 PY
+# On the builder the downloaded zip is no longer needed once unpacked; free its space.
+[[ -n "${LIFEOS_DELETE_ZIP:-}" ]] && rm -f "$SRC_ZIP"
 rm -rf "$SRC/__MACOSX"
 # Descend through single wrapper folders.
 while true; do

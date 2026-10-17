@@ -7,6 +7,8 @@ API="${LIFEOS_URL%/}/api/apk-builds/runner"
 JOB="$RUNNER_TEMP/job"; mkdir -p "$JOB"; chmod 700 "$JOB"
 LOG="$JOB/build.log"; SECRETS=()
 call() { curl -fsS --retry 3 -X POST "$API" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @-; }
+# Like call, but keeps Life OS's error message (for example "Not enough storage space ...").
+ask() { curl -sS --retry 3 -X POST "$API" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @-; }
 scrub() { local t; t="$(cat)"; for s in "${SECRETS[@]}" "$BUILDER_SECRET"; do [[ -n "$s" ]] && t="${t//"$s"/***}"; done; printf '%s' "$t" | sed -E 's#(X-Amz-[A-Za-z]+=)[^& ]+#\1***#g'; }
 finish() {
   local status="$1" error="${2:-}"
@@ -19,6 +21,31 @@ finish() {
     '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber)}' | call >/dev/null || true
 }
 fail() { echo "ERROR: $1" >> "$LOG"; finish failed "$1"; exit 1; }
+
+# Straight to storage: one upload for normal APKs, equal parts (each retried on its own) for large ones.
+upload_apk() {
+  local resp err url
+  if (( APK_SIZE <= 256 * 1048576 )); then
+    resp="$(jq -n --arg id "$BUILD_ID" --argjson size "$APK_SIZE" '{action:"upload_url",build_id:$id,size:$size}' | ask)"
+    url="$(jq -r '.url // empty' <<<"$resp" 2>/dev/null)"; err="$(jq -r '.error // empty' <<<"$resp" 2>/dev/null)"
+    [[ -n "$url" ]] || { fail "${err:-Could not get an upload link.}"; return 1; }
+    curl -fsS --retry 5 --retry-all-errors -X PUT -H "Content-Type: application/vnd.android.package-archive" -T "$JOB/app.apk" "$url" >/dev/null || { fail "Could not upload the APK."; return 1; }
+    return 0
+  fi
+  resp="$(jq -n --arg id "$BUILD_ID" --argjson size "$APK_SIZE" '{action:"apk_multipart",build_id:$id,size:$size}' | ask)"
+  err="$(jq -r '.error // empty' <<<"$resp" 2>/dev/null)"
+  local ps; ps="$(jq -r '.part_size // empty' <<<"$resp" 2>/dev/null)"
+  [[ -n "$ps" ]] || { fail "${err:-Could not get an upload link.}"; return 1; }
+  echo "==> Uploading the APK in $(jq '.urls|length' <<<"$resp") parts" >> "$LOG"
+  mkdir -p "$JOB/parts" && split -b "$ps" -d -a 5 "$JOB/app.apk" "$JOB/parts/p." || { fail "Could not upload the APK."; return 1; }
+  local i=0 f
+  for f in "$JOB/parts"/p.*; do
+    url="$(jq -r ".urls[$i]" <<<"$resp")"
+    curl -fsS --retry 6 --retry-all-errors -X PUT -T "$f" "$url" >/dev/null || { fail "Could not upload the APK."; return 1; }
+    rm -f "$f"; i=$((i + 1))
+  done
+  jq -n --arg id "$BUILD_ID" '{action:"apk_complete",build_id:$id}' | call >/dev/null || { fail "Could not upload the APK."; return 1; }
+}
 
 START="$(jq -n --arg id "$BUILD_ID" '{action:"start",build_id:$id}' | call)" || { echo "Life OS refused the job"; exit 1; }
 get() { jq -r "$1 // empty" <<<"$START"; }
@@ -35,21 +62,30 @@ else
   jq -n --arg id "$BUILD_ID" --arg ks "$(base64 -w0 "$KS_FILE")" '{action:"keystore",build_id:$id,keystore_b64:$ks}' | call >/dev/null || fail "Could not save the new signing key."
 fi
 jq -n --arg id "$BUILD_ID" '{action:"progress",build_id:$id}' | call >/dev/null || true
-curl -fsS --retry 3 -o "$JOB/source.zip" "$(get .source_url)" || fail "Could not download the project zip."
-unset START
+# Download straight from storage. Resumes where it stopped and asks for a fresh link when one expires.
+SRC_BYTES="$(get .source_bytes)"; SRC_URL="$(get .source_url)"
+echo "==> Downloading the project ($(( ${SRC_BYTES:-0} / 1048576 )) MB); $(df -BG --output=avail "$RUNNER_TEMP" | tail -1 | tr -d ' ') free on the build machine" >> "$LOG"
+for try in 1 2 3 4 5 6; do
+  [[ -n "$SRC_BYTES" && -f "$JOB/source.zip" && "$(stat -c %s "$JOB/source.zip")" == "$SRC_BYTES" ]] && break
+  curl -fsS --retry 5 --retry-all-errors --connect-timeout 30 -C - -o "$JOB/source.zip" "$SRC_URL" && [[ -z "$SRC_BYTES" ]] && break
+  sleep $(( try * 5 ))
+  SRC_URL="$(jq -n --arg id "$BUILD_ID" '{action:"source_url",build_id:$id}' | call | jq -r '.url // empty')" || true
+done
+[[ -f "$JOB/source.zip" && ( -z "$SRC_BYTES" || "$(stat -c %s "$JOB/source.zip")" == "$SRC_BYTES" ) ]] || fail "Could not download the project zip."
+unset START SRC_URL
+export LIFEOS_DELETE_ZIP=1
 
 export OUT_META="$JOB/meta"
 if bash "$(dirname "$0")/build.sh" "$JOB/source.zip" "$JOB/app.apk" 2>&1 | tee -a "$LOG"; [[ ${PIPESTATUS[0]} -eq 0 ]]; then
   set -a; source "$OUT_META"; set +a
   APK_SIZE="$(stat -c %s "$JOB/app.apk")"
-  # Need a fresh upload URL (builds can outlast the first one).
-  PUT_URL="$(jq -n --arg id "$BUILD_ID" '{action:"upload_url",build_id:$id}' | call | jq -r .url)" || fail "Could not get an upload link."
-  curl -fsS --retry 3 -X PUT -H "Content-Type: application/vnd.android.package-archive" -T "$JOB/app.apk" "$PUT_URL" >/dev/null || fail "Could not upload the APK."
+  upload_apk || exit 1
   # Launch test runs in the next workflow steps (emulator); hand the APK over.
   if [[ -n "${GITHUB_ENV:-}" ]]; then mkdir -p "$RUNNER_TEMP/smoke" && cp "$JOB/app.apk" "$RUNNER_TEMP/smoke/app.apk" && echo "LIFEOS_SMOKE_APK=$RUNNER_TEMP/smoke/app.apk" >> "$GITHUB_ENV" && SMOKE=pending; fi
   finish done
 else
   [[ -f "$OUT_META" ]] && { set -a; source "$OUT_META"; set +a; }
-  fail "The build failed. See the log below."
+  too_big="$(grep -m1 -o 'TOO BIG: .*' "$LOG" | cut -c10-)"
+  fail "${too_big:-The build failed. See the log below.}"
 fi
 rm -rf "$JOB"

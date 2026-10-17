@@ -14,7 +14,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    # Large projects: long downloads, uploads and builds. Life OS gives up on a build after 160 minutes.
+    timeout-minutes: 150
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
@@ -81,7 +82,7 @@ jobs:
         id: smoke1
         if: success() && env.LIFEOS_SMOKE_APK != ''
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 20
         env:
           LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
           BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
@@ -99,7 +100,7 @@ jobs:
         id: smoke2
         if: always() && env.LIFEOS_SMOKE_APK != '' && steps.smoke1.outcome == 'failure' && hashFiles(format('{0}/smoke/reported', runner.temp)) == ''
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 20
         env:
           LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
           BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
