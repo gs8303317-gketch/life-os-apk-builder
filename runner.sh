@@ -13,8 +13,16 @@ scrub() { local t; t="$(cat)"; for s in "${SECRETS[@]}" "$BUILDER_SECRET"; do [[
 finish() {
   local status="$1" error="${2:-}"
   # Full scrubbed log to R2 (best effort), then status with a short tail.
-  local log_url; log_url="$(jq -n --arg id "$BUILD_ID" '{action:"log_url",build_id:$id}' | call 2>/dev/null | jq -r '.url // empty')"
-  if [[ -n "$log_url" && -f "$LOG" ]]; then scrub < "$LOG" > "$LOG.clean"; curl -fsS --retry 2 -X PUT -H "Content-Type: text/plain; charset=utf-8" -T "$LOG.clean" "$log_url" >/dev/null || true; fi
+  # A fresh link for each try, so a slow or dropped upload never leaves a successful build without its log.
+  if [[ -f "$LOG" ]]; then
+    scrub < "$LOG" > "$LOG.clean"
+    local log_url try
+    for try in 1 2 3; do
+      log_url="$(jq -n --arg id "$BUILD_ID" '{action:"log_url",build_id:$id}' | call 2>/dev/null | jq -r '.url // empty')"
+      [[ -n "$log_url" ]] && curl -fsS --retry 2 --retry-all-errors -X PUT -H "Content-Type: text/plain; charset=utf-8" -T "$LOG.clean" "$log_url" >/dev/null && break
+      echo "Log upload try $try failed" >&2; sleep $(( try * 5 ))
+    done
+  fi
   local tail_txt; tail_txt="$(tail -c 12000 "$LOG" 2>/dev/null | scrub)"
   jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
     --arg pt "${project_type:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg vc "${version_code:-}" --arg tc "${toolchain:-}" --arg att "$(( ${attempts:-1} + ${extra_attempts:-0} ))" --arg size "${APK_SIZE:-0}" --arg smk "${SMOKE:-}" \
