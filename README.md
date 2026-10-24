@@ -23,7 +23,8 @@ their own signing step; `sign.sh` replaces that signature with the app's key.
 4. Build (`toolchain.sh`, `selfheal.sh`). The project's Gradle wrapper is used when its jar matches Gradle's
    official checksums; otherwise, or without a wrapper, an official Gradle checked against its SHA-256.
    Up to 3 Gradle attempts, each only for a known builder-side cause: missing SDK/NDK packages, out of
-   memory (more heap via `org.gradle.jvmargs`), one network retry. App code errors stop at once.
+   memory (more heap via `org.gradle.jvmargs`), missing generated colour resources, one network retry.
+   App code errors stop at once.
 5. Build type: `release`, or the project's own `deliver` / `lifeos.buildType`; if that fails, `FALLBACK` to `release`.
 
 Facts go to `$OUT_META` as plain `key=value` lines (`project_type`, `build_type`, `toolchain`, `attempts`,

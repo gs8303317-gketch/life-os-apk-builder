@@ -28,13 +28,15 @@ jobs:
     env:
       LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
       BUILD_ID: ${{ inputs.build_id }}
-      RUNNER_TOKEN: ${{ inputs.runner_token }}
     steps:
+      # The token is read from the event file and masked before any step can print it in its env list.
       - name: Check inputs
         run: |
           [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]] || { echo "Invalid build id"; exit 1; }
+          RUNNER_TOKEN=$(jq -r '.inputs.runner_token // ""' "$GITHUB_EVENT_PATH")
           [[ "$RUNNER_TOKEN" =~ ^[A-Za-z0-9_-]{40,100}$ ]] || { echo "Missing build token: Life OS must send runner_token"; exit 1; }
           echo "::add-mask::$RUNNER_TOKEN"
+          echo "RUNNER_TOKEN=$RUNNER_TOKEN" >> "$GITHUB_ENV"
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
       - uses: actions/checkout@v5
@@ -147,10 +149,11 @@ jobs:
     env:
       LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
       BUILD_ID: ${{ inputs.build_id }}
-      RUNNER_TOKEN: ${{ inputs.runner_token }}
     steps:
       - run: |
+          RUNNER_TOKEN=$(jq -r '.inputs.runner_token // ""' "$GITHUB_EVENT_PATH")
           echo "::add-mask::$RUNNER_TOKEN"
+          echo "RUNNER_TOKEN=$RUNNER_TOKEN" >> "$GITHUB_ENV"
           echo "LIFEOS_SMOKE_APK=$RUNNER_TEMP/smoke/app.apk" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
