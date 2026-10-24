@@ -239,21 +239,9 @@ gradle_attempts() {
     if run_gradle "$root" "$task" $EXTRA_ARGS; then break; fi
     meta attempts "$attempt"
     if is_code_error; then
-      # Small, unambiguous slips (extra }, smart quotes, copy leftovers…) are fixed in this temporary copy only, then built once more.
-      if [[ -z "${AUTOFIX_TRIED:-}" ]]; then
-        AUTOFIX_TRIED=1; AUTOFIX_BACKUP="$WORK/autofix-originals"
-        log "Compile errors found. Checking for small mistakes that are safe to fix in the build copy only"
-        if python3 "$TOOLS_DIR/autofix.py" "$root" "$AUTOFIX_BACKUP"; then
-          log "Building again with the auto-fixes"; AUTOFIX_ACTIVE=1; attempt=$((attempt + 1)); continue
-        fi
-        log "No safe automatic fix found"
-      elif [[ -n "${AUTOFIX_ACTIVE:-}" ]]; then
-        python3 "$TOOLS_DIR/autofix.py" --revert "$root" "$AUTOFIX_BACKUP"; AUTOFIX_ACTIVE=""
-        log "AUTO-FIX REVERTED: the auto-fixes did not make the code compile, so the original files were put back. The errors need a real fix."
-      fi
-      log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code beyond safe small fixes, so it will not retry."; meta failure_kind code; return 2
+      log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code, so it will not retry."; meta failure_kind code; return 2
     fi
-    if (( attempt >= max + ${AUTOFIX_TRIED:-0} )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
+    if (( attempt >= max )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
     if ! retry_fix "$root"; then log "STOP: no further automatic fix is known for this error."; return 1; fi
     attempt=$((attempt + 1))
   done
@@ -293,20 +281,6 @@ gradle_release() {
 }
 
 # ---- Node / Flutter -------------------------------------------------------
-use_project_node() {
-  local want=""
-  [[ -f .nvmrc ]] && want="$(tr -d ' v\r\n' < .nvmrc)"
-  [[ -z "$want" && -f .node-version ]] && want="$(tr -d ' v\r\n' < .node-version)"
-  [[ -z "$want" && -f package.json ]] && want="$(node -e 'const e=(require("./package.json").engines||{}).node||"";const m=e.match(/\d+/g);process.stdout.write(m?String(Math.max(...m.filter(x=>+x>=14&&+x<=24).map(Number),0)||""):"")' 2>/dev/null)"
-  want="${want%%.*}"; [[ "$want" =~ ^[0-9]+$ ]] || { log "Node $(node -v) (no version requested by the project)"; return; }
-  [[ "$(node -v | tr -d v | cut -d. -f1)" == "$want" ]] && { log "Node $(node -v) (as requested)"; return; }
-  local dir="$HOME/.cache/lifeos-node/$want"
-  if [[ ! -x "$dir/bin/node" ]]; then
-    local tgz; tgz="$(curl -fsSL "https://nodejs.org/dist/latest-v$want.x/" | grep -oE "node-v$want\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz" | head -1)"
-    [[ -n "$tgz" ]] && mkdir -p "$dir" && curl -fsSL "https://nodejs.org/dist/latest-v$want.x/$tgz" | tar -xJ -C "$dir" --strip-components=1 || { log "Could not get Node $want; using $(node -v)"; return; }
-  fi
-  export PATH="$dir/bin:$PATH"; log "Node $(node -v) (requested by the project)"
-}
 flutter_version() {
   local v=""
   [[ -f .fvmrc ]] && v="$(sed -n 's/.*"flutter"\s*:\s*"\([^"]*\)".*/\1/p' .fvmrc | head -1)"
