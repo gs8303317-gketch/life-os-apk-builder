@@ -1,0 +1,9 @@
+/build/
+/dist/
+/signing/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.idsig
+*.secret

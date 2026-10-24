@@ -1,0 +1,117 @@
+name: Self-test
+run-name: Self-test of ${{ inputs.engine_ref || github.sha }}
+# Builds a fixed set of real projects with the builder engine and reports a table:
+# result, project type, build type, versionCode, package, label, signer SHA-256 (test key), attempts.
+# Also warms the dependency caches that the Build APK workflow restores (only this trusted
+# workflow saves caches; app builds never do).
+on:
+  workflow_dispatch:
+    inputs:
+      engine_ref:
+        description: Builder commit to test (empty = this commit)
+        required: false
+        type: string
+      fixtures:
+        description: Projects to build, comma separated, or all
+        required: false
+        default: all
+        type: string
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      fixtures: ${{ steps.list.outputs.fixtures }}
+    steps:
+      - id: list
+        env:
+          WANT: ${{ inputs.fixtures }}
+        run: |
+          all='kotlin,aegis,script,flutter,expo,capacitor,html,webapp,github'
+          [[ -z "$WANT" || "$WANT" == all ]] && WANT="$all"
+          echo "fixtures=$(jq -cn --arg w "$WANT" '$w | split(",") | map(gsub("^ +| +$"; "")) | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.engine_ref || github.sha }}
+          persist-credentials: false
+      - name: Unit tests
+        run: |
+          sudo apt-get install -y -qq p7zip-full >/dev/null 2>&1 || true
+          rc=0
+          for t in test_*.sh; do echo "== $t"; bash "$t" || rc=1; done
+          for t in test_*.py; do [[ -f "$t" ]] || continue; echo "== $t"; python3 "$t" || rc=1; done
+          exit $rc
+  build:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: ${{ fromJSON(needs.plan.outputs.fixtures) }}
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+      - uses: actions/checkout@v5
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.engine_ref || github.sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: |
+            11
+            21
+            17
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Dependency caches
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle/lifeos-dists
+            ~/.npm
+            ~/.pub-cache
+            ~/.cache/lifeos-flutter
+            ~/.cache/lifeos-node
+          key: lifeos-deps-v2-${{ matrix.fixture }}-${{ github.run_id }}
+          restore-keys: |
+            lifeos-deps-v2-${{ matrix.fixture }}-
+      - name: Build ${{ matrix.fixture }}
+        run: bash harness/selftest/run.sh "${{ matrix.fixture }}" engine "$RUNNER_TEMP/result"
+      - name: Keep result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.fixture }}
+          path: |
+            ${{ runner.temp }}/result/result.json
+            ${{ runner.temp }}/result/build.log
+          retention-days: 14
+          if-no-files-found: ignore
+  report:
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+      - name: Table
+        run: python3 selftest/report.py results | tee -a "$GITHUB_STEP_SUMMARY"

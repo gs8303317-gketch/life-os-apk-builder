@@ -1,0 +1,1 @@
+{ "expo": { "name": "Selftest Expo", "slug": "selftest-expo", "version": "1.0.0", "android": { "package": "com.lifeos.selftest.expo", "versionCode": 2 } } }
