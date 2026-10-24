@@ -7,7 +7,7 @@ TOTAL_ATTEMPTS=0
 attempt_log() { log "ATTEMPT $1/$2 [$3]: $4"; (( $1 > 1 )) && TOTAL_ATTEMPTS=$((TOTAL_ATTEMPTS + 1)); meta extra_attempts "$TOTAL_ATTEMPTS"; }
 
 # Runs a network command, retrying once after a pause (downloads, git clone).
-net_retry() { "$@" && return 0; log "Network retry for: $1 (waiting 15s)"; sleep 15; "$@"; }
+net_retry() { "$@" && return 0; log >&2 "Network retry for: $1 (waiting 15s)"; sleep 15; "$@"; }
 
 # Runs a command, keeps its output in STEP_LOG and on screen. Time-limited.
 run_step() { local limit="$1"; shift; timeout --kill-after=30 "$limit" bash -c '"$@"' _ "$@" 2>&1 | tee "$STEP_LOG"; local rc=${PIPESTATUS[0]}; [[ $rc -eq 124 ]] && log "Step timed out after $limit"; return "$rc"; }
@@ -26,9 +26,15 @@ use_node() {   # switch to Node major $1 (downloaded once, cached)
   local want="$1"; [[ "$(node -v 2>/dev/null | tr -d v | cut -d. -f1)" == "$want" ]] && return 0
   local dir="$HOME/.cache/lifeos-node/$want"
   if [[ ! -x "$dir/bin/node" ]]; then
-    local tgz; tgz="$(net_retry curl -fsSL "https://nodejs.org/dist/latest-v$want.x/" | grep -oE "node-v$want\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz" | head -1 || true)"
+    # The tarball is checked against Node's published SHA-256 list before it is unpacked.
+    local base="https://nodejs.org/dist/latest-v$want.x" sums tgz tmp
+    sums="$(net_retry curl -fsSL "$base/SHASUMS256.txt" || true)"
+    tgz="$(grep -oE "node-v$want\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz" <<<"$sums" | head -1 || true)"
     [[ -n "$tgz" ]] || { log "Could not find Node $want"; return 1; }
-    mkdir -p "$dir"; net_retry bash -c "curl -fsSL 'https://nodejs.org/dist/latest-v$want.x/$tgz' | tar -xJ -C '$dir' --strip-components=1" || return 1
+    tmp="$(mktemp -d)"
+    net_retry curl -fsSL -o "$tmp/$tgz" "$base/$tgz" && grep " $tgz\$" <<<"$sums" | (cd "$tmp" && sha256sum -c --quiet -) \
+      || { rm -rf "$tmp"; log "Node $want download failed or did not match its published checksum"; return 1; }
+    mkdir -p "$dir" && tar -xJf "$tmp/$tgz" -C "$dir" --strip-components=1; local rc=$?; rm -rf "$tmp"; (( rc == 0 )) || { rm -rf "$dir"; return 1; }
   fi
   export PATH="$dir/bin:$PATH"; hash -r; log "Node $(node -v)"
 }

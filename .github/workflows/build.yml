@@ -1,11 +1,20 @@
 name: Build APK
 run-name: Build ${{ inputs.build_id }}
+# Three jobs, so the app's signing key is never on a machine that runs the project's own code:
+#   build        runs the project's build (untrusted). Holds only this build's token from Life OS.
+#   sign         fresh machine, builder code only. Gets the key with the builder secret, signs, uploads, reports.
+#   launch-test  installs and opens the signed APK on an emulator. Holds only the build token.
+# Build jobs only restore dependency caches (made by the Self-test workflow); they never save them.
 on:
   workflow_dispatch:
     inputs:
       build_id:
         description: Life OS build id
         required: true
+        type: string
+      runner_token:
+        description: Token Life OS made for this build (works only while it runs)
+        required: false
         type: string
 permissions:
   contents: read
@@ -14,12 +23,23 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # Large projects: long downloads, uploads and builds. Life OS gives up on a build after 160 minutes.
-    timeout-minutes: 150
+    # Large projects: long downloads and builds. Life OS gives up on a build after 160 minutes.
+    timeout-minutes: 140
+    env:
+      LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
+      BUILD_ID: ${{ inputs.build_id }}
+      RUNNER_TOKEN: ${{ inputs.runner_token }}
     steps:
+      - name: Check inputs
+        run: |
+          [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]] || { echo "Invalid build id"; exit 1; }
+          [[ "$RUNNER_TOKEN" =~ ^[A-Za-z0-9_-]{40,100}$ ]] || { echo "Missing build token: Life OS must send runner_token"; exit 1; }
+          echo "::add-mask::$RUNNER_TOKEN"
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -31,8 +51,9 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - name: Restore build caches
-        uses: actions/cache@v5
+      # Exact keys only: entries made by the trusted Self-test run for this builder commit.
+      - name: Restore Gradle caches
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.gradle/caches
@@ -42,32 +63,117 @@ jobs:
             ~/.pub-cache
             ~/.cache/lifeos-flutter
             ~/.cache/lifeos-node
-          key: lifeos-build-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: |
-            lifeos-build-${{ runner.os }}-
-      - name: Build
+          key: lifeos-deps-v3-gradle-${{ github.sha }}
+      - name: Restore Flutter caches
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle/lifeos-dists
+            ~/.npm
+            ~/.pub-cache
+            ~/.cache/lifeos-flutter
+            ~/.cache/lifeos-node
+          key: lifeos-deps-v3-flutter-${{ github.sha }}
+      - name: Build (unsigned)
         env:
-          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
-          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
-          BUILD_ID: ${{ inputs.build_id }}
+          OUT: ${{ runner.temp }}/out
         run: bash runner.sh
-      # Launch test on an emulator. Builder-side problems never fail the build: retry once, else "skipped".
+      - name: Hand over to signing
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: |
+            ${{ runner.temp }}/out/app-unsigned.apk
+            ${{ runner.temp }}/out/meta
+            ${{ runner.temp }}/out/build.log
+          retention-days: 1
+          if-no-files-found: ignore
+          compression-level: 1
+
+  sign:
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      smoke: ${{ steps.sign.outputs.smoke }}
+    env:
+      LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
+      BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
+      BUILD_ID: ${{ inputs.build_id }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: unsigned
+          path: ${{ runner.temp }}/in
+      - name: Sign, upload and report
+        id: sign
+        env:
+          IN: ${{ runner.temp }}/in
+          SMOKE_DIR: ${{ runner.temp }}/smoke
+        run: bash sign-job.sh
+      - name: Hand over to the launch test
+        if: steps.sign.outputs.smoke == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          path: ${{ runner.temp }}/smoke/app.apk
+          retention-days: 1
+          compression-level: 0
+      - name: Report failure
+        if: failure() || cancelled()
+        run: |
+          [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]] || exit 0
+          jq -n --arg id "$BUILD_ID" '{action:"finish",build_id:$id,status:"failed",error:"The build runner stopped unexpectedly."}' |
+            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
+
+  # Launch test on an emulator. Builder-side problems never fail the build: retry once, else "skipped".
+  launch-test:
+    needs: sign
+    if: always() && needs.sign.outputs.smoke == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
+      BUILD_ID: ${{ inputs.build_id }}
+      RUNNER_TOKEN: ${{ inputs.runner_token }}
+    steps:
+      - run: |
+          echo "::add-mask::$RUNNER_TOKEN"
+          echo "LIFEOS_SMOKE_APK=$RUNNER_TEMP/smoke/app.apk" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed
+          path: ${{ runner.temp }}/smoke
       - name: Enable KVM
-        if: success() && env.LIFEOS_SMOKE_APK != ''
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
-      - name: Cache test device
-        if: success() && env.LIFEOS_SMOKE_APK != ''
+      - name: Restore test device
         id: avd-cache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.android/avd/*
             ~/.android/adb*
-          key: lifeos-avd-30-x86_64-v1
+          key: lifeos-avd-30-x86_64-v2
       - name: Create test device snapshot
-        if: success() && env.LIFEOS_SMOKE_APK != '' && steps.avd-cache.outputs.cache-hit != 'true'
+        id: avd-create
+        if: steps.avd-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -78,15 +184,20 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: echo "Snapshot ready"
+      # Saved right after it is made, before any app is installed on it.
+      - name: Save test device
+        if: steps.avd-cache.outputs.cache-hit != 'true' && steps.avd-create.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: lifeos-avd-30-x86_64-v2
       - name: Launch test
         id: smoke1
-        if: success() && env.LIFEOS_SMOKE_APK != ''
         continue-on-error: true
         timeout-minutes: 20
-        env:
-          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
-          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
-          BUILD_ID: ${{ inputs.build_id }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 30
@@ -98,13 +209,9 @@ jobs:
           script: bash smoke.sh
       - name: Launch test (retry)
         id: smoke2
-        if: always() && env.LIFEOS_SMOKE_APK != '' && steps.smoke1.outcome == 'failure' && hashFiles(format('{0}/smoke/reported', runner.temp)) == ''
+        if: always() && steps.smoke1.outcome == 'failure' && hashFiles(format('{0}/smoke/reported', runner.temp)) == ''
         continue-on-error: true
         timeout-minutes: 20
-        env:
-          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
-          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
-          BUILD_ID: ${{ inputs.build_id }}
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 30
@@ -115,17 +222,13 @@ jobs:
           disable-animations: true
           script: bash smoke.sh
       - name: Report launch test skipped
-        if: always() && env.LIFEOS_SMOKE_APK != ''
-        env:
-          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
-          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
-          BUILD_ID: ${{ inputs.build_id }}
+        if: always()
         run: |
           [[ -f "$RUNNER_TEMP/smoke/reported" ]] && exit 0
           jq -n --arg id "$BUILD_ID" '{action:"smoke",build_id:$id,result:"skipped",detail:"The test device did not start. This is not a problem with your app."}' |
-            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
+            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $RUNNER_TOKEN" -H "Content-Type: application/json" --data-binary @- || true
       - name: Keep launch test files
-        if: always() && env.LIFEOS_SMOKE_APK != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: launch-test
@@ -134,13 +237,3 @@ jobs:
             ${{ runner.temp }}/smoke/logcat.txt
           retention-days: 7
           if-no-files-found: ignore
-      - name: Report failure
-        if: failure() || cancelled()
-        env:
-          LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
-          BUILDER_SECRET: ${{ secrets.APK_BUILDER_SECRET }}
-          BUILD_ID: ${{ inputs.build_id }}
-        run: |
-          [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]] || exit 0
-          jq -n --arg id "$BUILD_ID" '{action:"finish",build_id:$id,status:"failed",error:"The build runner stopped unexpectedly."}' |
-            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true

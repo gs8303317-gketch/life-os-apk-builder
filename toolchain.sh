@@ -56,13 +56,31 @@ ensure_sdk_package() {
 }
 
 # ---- Gradle ---------------------------------------------------------------
-gradle_dist() {   # download (cached) and print the gradle binary for version $1
+gradle_dist() {   # download (cached) and print the gradle binary for version $1; the zip is checked against Gradle's SHA-256
   local v="$1" base="${GRADLE_USER_HOME:-$HOME/.gradle}/lifeos-dists"; mkdir -p "$base"
+  [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,2}(-rc-[0-9]+)?$ ]] || { log >&2 "Unknown Gradle version '$v'"; return 1; }
   if [[ ! -x "$base/gradle-$v/bin/gradle" ]]; then
-    curl -fsSL --retry 3 -o "$base/gradle-$v.zip" "https://services.gradle.org/distributions/gradle-$v-bin.zip" >&2 || return 1
+    local url="https://services.gradle.org/distributions/gradle-$v-bin.zip" want
+    want="$(net_retry curl -fsSL "$url.sha256" | tr -d ' \r\n')" && [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { log >&2 "Could not get the checksum of Gradle $v"; return 1; }
+    net_retry curl -fsSL -o "$base/gradle-$v.zip" "$url" >&2 || return 1
+    echo "$want  $base/gradle-$v.zip" | sha256sum -c --quiet - >&2 || { rm -f "$base/gradle-$v.zip"; log >&2 "Gradle $v download did not match its published checksum"; return 1; }
     unzip -qo "$base/gradle-$v.zip" -d "$base" >&2 && rm -f "$base/gradle-$v.zip"
   fi
   echo "$base/gradle-$v/bin/gradle"
+}
+
+# True when the project's gradle-wrapper.jar is an official Gradle release. Uses the checksum list of
+# Gradle's own wrapper-validation action (every released wrapper jar).
+WRAPPER_SUMS_URL="https://raw.githubusercontent.com/gradle/actions/main/sources/src/wrapper-validation/wrapper-checksums.json"
+wrapper_jar_official() {
+  local sum list="$HOME/.cache/lifeos-wrapper-checksums.json"
+  sum="$(sha256sum "$1" | cut -d' ' -f1)"
+  if [[ ! -s "$list" ]]; then
+    mkdir -p "$(dirname "$list")"
+    net_retry curl -fsSL -o "$list.tmp" "$WRAPPER_SUMS_URL" && jq -e 'length > 100' "$list.tmp" >/dev/null 2>&1 \
+      && mv "$list.tmp" "$list" || { rm -f "$list.tmp"; return 1; }
+  fi
+  jq -e --arg s "$sum" 'any(.[]; .checksum == $s)' "$list" >/dev/null
 }
 
 # Inject default plugin versions (temp copy only) when the project applies plugins without any version.
@@ -99,8 +117,13 @@ resolve_gradle() {
   local kt wv why; kt="$(kotlin_version "$root")"; wv="$(wrapper_version "$root")"
   # The project's own Gradle wrapper is always used. Without the wrapper jar, the version it names is
   # downloaded; without any wrapper, Gradle is matched to the project's AGP.
-  if [[ -f "$root/gradlew" && -f "$root/gradle/wrapper/gradle-wrapper.jar" ]]; then
-    chmod +x "$root/gradlew"; GRADLE_BIN="$root/gradlew"; GRADLE_VER="${wv:-wrapper}"; why="the project's Gradle wrapper"
+  local jar="$root/gradle/wrapper/gradle-wrapper.jar"
+  if [[ -f "$root/gradlew" && -f "$jar" ]] && ! wrapper_jar_official "$jar"; then
+    log "The project's gradle-wrapper.jar is not an official Gradle release (or its checksum could not be checked); using official Gradle ${wv:-matched to AGP} instead"
+    rm -f "$jar"
+  fi
+  if [[ -f "$root/gradlew" && -f "$jar" ]]; then
+    chmod +x "$root/gradlew"; GRADLE_BIN="$root/gradlew"; GRADLE_VER="${wv:-wrapper}"; why="the project's Gradle wrapper (official jar)"
   else
     if [[ -n "$wv" ]]; then GRADLE_VER="$wv"; why="named by the project's wrapper settings (wrapper jar missing)"
     else GRADLE_VER="$(gradle_pick_for_agp "$AGP")"; why="no Gradle wrapper; matched to AGP ${AGP:-default}"; fi

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Detects an Android project type in a source zip, builds a release APK and signs it.
-# Usage: build.sh <source archive: .zip, .tar.gz, .7z or .rar> <out.apk>
-# Env: KS_FILE KS_STORE_PASS KS_ALIAS KS_KEY_PASS, APP_NAME (optional), ANDROID_SDK_ROOT, JAVA_HOME
-# Writes the detected type to $OUT_META (key=value lines) when set.
+# Detects an Android project type in a source archive and builds an UNSIGNED release APK.
+# Signing happens afterwards in sign.sh, in a separate job: the app's key is never on the machine
+# that runs the project's own build code.
+# Usage: build.sh <source archive: .zip, .tar.gz, .7z or .rar> <out-unsigned.apk>
+# Env: APP_NAME, LIFEOS_MIN_VERSION_CODE, LIFEOS_PACKAGE, LIFEOS_LABEL, LIFEOS_ICON (optional), ANDROID_SDK_ROOT, JAVA_HOME
+# Writes facts about the build to $OUT_META (plain key=value lines) when set.
 set -euo pipefail
 SRC_ZIP="$1"; OUT_APK="$2"
-: "${KS_FILE:?}" "${KS_STORE_PASS:?}" "${KS_ALIAS:?}" "${KS_KEY_PASS:?}"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"; [[ -d "$SDK" ]] || { echo "Android SDK not found" >&2; exit 1; }
 export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK"
 WORK="$(mktemp -d)"; SRC="$WORK/src"; mkdir -p "$SRC"
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-meta() { [[ -n "${OUT_META:-}" ]] && printf '%s=%q\n' "$1" "$2" >> "$OUT_META" || true; }
+meta() { [[ -n "${OUT_META:-}" ]] && printf '%s=%s\n' "$1" "$(tr '\n\r' '  ' <<<"$2" | sed 's/ *$//')" >> "$OUT_META" || true; }
 log() { echo "==> $*"; }
 
 log "Unpacking source"
@@ -221,9 +222,13 @@ case "$TYPE" in
   gradle) gradle_release "$(find_gradle_root)";;
   script)
     s="$(find_script)"; chmod +x "$s"
-    export SIGNING_KEYSTORE="$KS_FILE" SIGNING_STORE_PASSWORD="$KS_STORE_PASS" SIGNING_KEY_ALIAS="$KS_ALIAS" SIGNING_KEY_PASSWORD="$KS_KEY_PASS"
-    bash "$s"
-    unset SIGNING_KEYSTORE SIGNING_STORE_PASSWORD SIGNING_KEY_ALIAS SIGNING_KEY_PASSWORD
+    # Scripts that sign their own APK get a throwaway key for this build only; sign.sh then signs the
+    # APK again with the app's real key, which replaces this signature.
+    tmp_pass="$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')"
+    keytool -genkeypair -keystore "$WORK/temp-key.p12" -storetype PKCS12 -alias temp -keyalg RSA -keysize 2048 -validity 2 \
+      -storepass "$tmp_pass" -keypass "$tmp_pass" -dname "CN=Temporary build key" >/dev/null 2>&1
+    log "build_apk.sh gets a temporary signing key; the APK is signed with the app's own key afterwards"
+    SIGNING_KEYSTORE="$WORK/temp-key.p12" SIGNING_STORE_PASSWORD="$tmp_pass" SIGNING_KEY_ALIAS=temp SIGNING_KEY_PASSWORD="$tmp_pass" bash "$s"
     BUILT="$(find . -name '*.apk' -newer "$s" -not -path '*/build/*' | head -1)"
     [[ -n "$BUILT" ]] || BUILT="$(find . -name '*.apk' | head -1)";;
   web-build)
@@ -245,16 +250,11 @@ if [[ -n "$VC0" && "$VC0" -lt "$MIN_VC" ]]; then
   log "Raising versionCode from $VC0 to $MIN_VC so this APK installs over the previous one"
   python3 "$TOOLS_DIR/set_version_code.py" "$BUILT" "$WORK/versioned.apk" "$MIN_VC" && BUILT="$WORK/versioned.apk"
 fi
-log "Signing with $(basename "$BT") build tools"
-"$BT/zipalign" -f -p 4 "$BUILT" "$WORK/aligned.apk"
-"$BT/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_STORE_PASS --key-pass env:KS_KEY_PASS --out "$OUT_APK" "$WORK/aligned.apk"
-"$BT/apksigner" verify "$OUT_APK"
-CERT="$("$BT/apksigner" verify --print-certs "$OUT_APK" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)"
-meta cert_sha256 "$CERT"
-VN="$("$BT/aapt2" dump badging "$OUT_APK" 2>/dev/null | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1 || true)"
+VN="$("$BT/aapt2" dump badging "$BUILT" 2>/dev/null | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1 || true)"
 meta version_name "$VN"
-VC="$("$BT/aapt2" dump badging "$OUT_APK" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1 || true)"
+VC="$("$BT/aapt2" dump badging "$BUILT" 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1 || true)"
 meta version_code "$VC"
 [[ -n "$VC" && "$VC" -lt "$MIN_VC" ]] && log "Note: versionCode $VC is lower than $MIN_VC, so it may not install over the previous APK."
-log "Signed APK ready ($(du -h "$OUT_APK" | cut -f1)), certificate SHA-256 $CERT"
+cp "$BUILT" "$OUT_APK"
+log "Unsigned APK ready ($(du -h "$OUT_APK" | cut -f1)); it is signed next, in a separate step"
 rm -rf "$WORK"

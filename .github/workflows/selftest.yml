@@ -2,9 +2,12 @@ name: Self-test
 run-name: Self-test of ${{ inputs.engine_ref || github.sha }}
 # Builds a fixed set of real projects with the builder engine and reports a table:
 # result, project type, build type, versionCode, package, label, signer SHA-256 (test key), attempts.
-# Also warms the dependency caches that the Build APK workflow restores (only this trusted
-# workflow saves caches; app builds never do).
+# On every push to main it also makes the dependency caches that Build APK restores for that commit
+# (exact keys: lifeos-deps-v3-gradle-<sha> from the aegis project, lifeos-deps-v3-flutter-<sha> from
+# the flutter project). Only this workflow, building known projects, saves caches; app builds never do.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       engine_ref:
@@ -75,8 +78,16 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - name: Dependency caches
-        uses: actions/cache@v5
+      - name: Cache group
+        id: group
+        run: |
+          case "${{ matrix.fixture }}" in flutter|flutter2) g=flutter;; *) g=gradle;; esac
+          echo "key=lifeos-deps-v3-$g-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          # The two projects that make the caches for app builds (pushes to main only).
+          [[ "${{ github.event_name }}" == push && "${{ matrix.fixture }}" =~ ^(aegis|flutter)$ ]] && echo "save=yes" >> "$GITHUB_OUTPUT" || true
+      - name: Restore dependency caches
+        id: restore
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.gradle/caches
@@ -86,11 +97,22 @@ jobs:
             ~/.pub-cache
             ~/.cache/lifeos-flutter
             ~/.cache/lifeos-node
-          key: lifeos-deps-v2-${{ matrix.fixture }}-${{ github.run_id }}
-          restore-keys: |
-            lifeos-deps-v2-${{ matrix.fixture }}-
+          key: ${{ steps.group.outputs.key }}
       - name: Build ${{ matrix.fixture }}
         run: bash harness/selftest/run.sh "${{ matrix.fixture }}" engine "$RUNNER_TEMP/result"
+      - name: Save dependency caches
+        if: success() && steps.group.outputs.save == 'yes' && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle/lifeos-dists
+            ~/.npm
+            ~/.pub-cache
+            ~/.cache/lifeos-flutter
+            ~/.cache/lifeos-node
+          key: ${{ steps.group.outputs.key }}
       - name: Keep result
         if: always()
         uses: actions/upload-artifact@v4

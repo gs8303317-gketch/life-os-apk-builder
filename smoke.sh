@@ -2,10 +2,12 @@
 # Launch test: install the built APK on the emulator, open it, wait, take a screenshot and read the crash log.
 # Runs inside reactivecircus/android-emulator-runner. Exit 0 = result reported; non-zero = emulator problem (retry).
 set -uo pipefail
-: "${LIFEOS_URL:?}" "${BUILDER_SECRET:?}" "${BUILD_ID:?}" "${LIFEOS_SMOKE_APK:?}"
+: "${LIFEOS_URL:?}" "${BUILD_ID:?}" "${LIFEOS_SMOKE_APK:?}"
+# The build's own token (this job installs and opens the app, so it gets no builder secret).
+AUTH="${RUNNER_TOKEN:-${BUILDER_SECRET:?}}"
 API="${LIFEOS_URL%/}/api/apk-builds/runner"
 OUT="$RUNNER_TEMP/smoke"; mkdir -p "$OUT"
-call() { curl -fsS --retry 3 -X POST "$API" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @-; }
+call() { curl -fsS --retry 3 -X POST "$API" -H "Authorization: Bearer $AUTH" -H "Content-Type: application/json" --data-binary @-; }
 report() {  # result detail stack
   jq -n --arg id "$BUILD_ID" --arg r "$1" --arg d "$2" --arg s "${3:-}" '{action:"smoke",build_id:$id,result:$r,detail:$d,stack:$s}' | call >/dev/null && touch "$OUT/reported"
 }
