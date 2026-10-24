@@ -25,8 +25,8 @@ finish() {
   fi
   local tail_txt; tail_txt="$(tail -c 12000 "$LOG" 2>/dev/null | scrub)"
   jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
-    --arg pt "${project_type:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg vc "${version_code:-}" --arg tc "${toolchain:-}" --arg att "$(( ${attempts:-1} + ${extra_attempts:-0} ))" --arg size "${APK_SIZE:-0}" --arg smk "${SMOKE:-}" \
-    '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber)}' | call >/dev/null || true
+    --arg pt "${project_type:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg vc "${version_code:-}" --arg tc "${toolchain:-}" --arg bt "${build_type:-}" --arg att "$(( ${attempts:-1} + ${extra_attempts:-0} ))" --arg size "${APK_SIZE:-0}" --arg smk "${SMOKE:-}" \
+    '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,build_type:$bt,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber)}' | call >/dev/null || true
 }
 fail() { echo "ERROR: $1" >> "$LOG"; finish failed "$1"; exit 1; }
 

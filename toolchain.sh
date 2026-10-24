@@ -205,22 +205,38 @@ GR
 }
 
 EXTRA_ARGS=""
-gradle_release() {
-  local root; root="$(cd "$1" && pwd)"
-  [[ -f "$root/local.properties" ]] || echo "sdk.dir=$SDK" > "$root/local.properties"
-  python3 "$TOOLS_DIR/preflight.py" "$root" || true
-  if [[ -n "${LIFEOS_LABEL:-}${LIFEOS_ICON:-}" ]]; then
-    [[ -n "${LIFEOS_ICON:-}" ]] && { python3 -c 'import PIL' 2>/dev/null || pip install -q --user pillow >/dev/null 2>&1 || true; }
-    python3 "$TOOLS_DIR/details.py" "$root" || log "App details: could not apply the name or icon"
+# Optimized build type a project asks for itself. Only plain Gradle projects (not generated wrappers).
+# Explicit opt-in only: a `lifeos.buildType` file or `lifeos.buildType=<name>` in gradle.properties,
+# or a build type literally named "deliver" declared in the project's own Gradle files.
+# The type must be declared in the project; minify/R8 settings always come from the project itself.
+optimized_build_type() {
+  local root="$1" hint="" f
+  [[ "${TYPE:-}" == gradle && -z "${GENERATED_ANDROID:-}" ]] || return 0
+  for f in "$root/lifeos.buildType" "$PWD/lifeos.buildType"; do
+    [[ -f "$f" ]] && { hint="$(tr -d ' \t\r\n' < "$f")"; break; }
+  done
+  [[ -z "$hint" && -f "$root/gradle.properties" ]] && hint="$(sed -n 's/^[[:space:]]*lifeos\.buildType[[:space:]]*=[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$root/gradle.properties" | tail -1)"
+  declares_type() {
+    grep -rqE "(create|register|maybeCreate|getByName)\(['\"]$1['\"]\)|^[[:space:]]*$1[[:space:]]*\{" \
+      --include='*.gradle' --include='*.gradle.kts' --exclude-dir=build --exclude-dir=.gradle "$root" 2>/dev/null
+  }
+  if [[ -n "$hint" ]]; then
+    if [[ ! "$hint" =~ ^[a-z][A-Za-z0-9]{0,40}$ || "$hint" == release ]]; then [[ "$hint" == release ]] || log >&2 "Build type hint '$hint' is not a valid build type name; using release"; return 0; fi
+    if [[ "$hint" == debug ]]; then log >&2 "Build type hint 'debug' ignored (debug builds are not for installing); using release"; return 0; fi
+    if declares_type "$hint"; then echo "$hint"; else log >&2 "Build type hint '$hint' is not declared in the project; using release"; fi
+    return 0
   fi
-  resolve_gradle "$root" || return 1
-  use_jdk "$JDK_VER"
-  prepare_sdk "$root"
-  local attempt=1 max=4
+  declares_type deliver && echo deliver
+  return 0
+}
+
+# Gradle build with the self-heal retry loop. $1 root, $2 Gradle task.
+gradle_attempts() {
+  local root="$1" task="$2" attempt=1 max=4
   while true; do
-    log "ATTEMPT $attempt/$max: Gradle $GRADLE_VER, JDK $JDK_VER${EXTRA_ARGS:+, $EXTRA_ARGS}"
+    log "ATTEMPT $attempt/$max: $task, Gradle $GRADLE_VER, JDK $JDK_VER${EXTRA_ARGS:+, $EXTRA_ARGS}"
     # shellcheck disable=SC2086
-    if run_gradle "$root" assembleRelease $EXTRA_ARGS; then break; fi
+    if run_gradle "$root" "$task" $EXTRA_ARGS; then break; fi
     meta attempts "$attempt"
     if is_code_error; then
       # Small, unambiguous slips (extra }, smart quotes, copy leftovers…) are fixed in this temporary copy only, then built once more.
@@ -235,15 +251,45 @@ gradle_release() {
         python3 "$TOOLS_DIR/autofix.py" --revert "$root" "$AUTOFIX_BACKUP"; AUTOFIX_ACTIVE=""
         log "AUTO-FIX REVERTED: the auto-fixes did not make the code compile, so the original files were put back. The errors need a real fix."
       fi
-      log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code beyond safe small fixes, so it will not retry."; meta failure_kind code; return 1
+      log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code beyond safe small fixes, so it will not retry."; meta failure_kind code; return 2
     fi
     if (( attempt >= max + ${AUTOFIX_TRIED:-0} )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
     if ! retry_fix "$root"; then log "STOP: no further automatic fix is known for this error."; return 1; fi
     attempt=$((attempt + 1))
   done
   meta attempts "$attempt"
+}
+
+gradle_release() {
+  local root; root="$(cd "$1" && pwd)"
+  [[ -f "$root/local.properties" ]] || echo "sdk.dir=$SDK" > "$root/local.properties"
+  python3 "$TOOLS_DIR/preflight.py" "$root" || true
+  if [[ -n "${LIFEOS_LABEL:-}${LIFEOS_ICON:-}" ]]; then
+    [[ -n "${LIFEOS_ICON:-}" ]] && { python3 -c 'import PIL' 2>/dev/null || pip install -q --user pillow >/dev/null 2>&1 || true; }
+    python3 "$TOOLS_DIR/details.py" "$root" || log "App details: could not apply the name or icon"
+  fi
+  resolve_gradle "$root" || return 1
+  use_jdk "$JDK_VER"
+  prepare_sdk "$root"
+  local bt; bt="$(optimized_build_type "$root")"
+  BUILD_TYPE=release
+  if [[ -n "$bt" ]]; then
+    log "Build type: $bt (optimized build type defined by the project)"
+    export LIFEOS_BUILD_TYPE="$bt"
+    local rc=0; gradle_attempts "$root" "assemble${bt^}" || rc=$?
+    if (( rc == 0 )) && BUILT="$(pick_apk "$root" "$bt")" && [[ -n "$BUILT" ]]; then BUILD_TYPE="$bt"
+    else
+      log "FALLBACK: the '$bt' build did not produce an APK, so building the normal release instead"
+      meta build_type_fallback "$bt"; BUILT=""
+    fi
+  fi
+  if [[ "$BUILD_TYPE" == release ]]; then
+    log "Build type: release"
+    gradle_attempts "$root" assembleRelease || return 1
+    BUILT="$(pick_apk "$root" release)"; [[ -n "$BUILT" ]] || { echo "ERROR: Gradle finished but no release APK was found" >&2; return 1; }
+  fi
+  meta build_type "$BUILD_TYPE"
   meta toolchain "AGP ${AGP:-?} · Gradle $GRADLE_VER · JDK $JDK_VER"
-  BUILT="$(pick_apk "$root")"; [[ -n "$BUILT" ]] || { echo "ERROR: Gradle finished but no release APK was found" >&2; return 1; }
 }
 
 # ---- Node / Flutter -------------------------------------------------------

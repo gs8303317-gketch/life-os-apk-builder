@@ -79,14 +79,16 @@ elif find_web_root >/dev/null; then TYPE=web
 else echo "Could not detect the project type. Supported: Gradle (Kotlin/Java), build_apk.sh script, Flutter, React Native/Expo, Capacitor, Cordova/Ionic, HTML/CSS/JS, React/Vite." >&2; exit 2; fi
 export TYPE; log "Detected project type: $TYPE"; meta project_type "$TYPE"
 
-# We sign every APK ourselves, so drop project release signing configs (they usually need missing keys).
+# We sign every APK ourselves, so drop project signing configs of the built type (they usually need missing keys).
 INIT_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"; mkdir -p "$INIT_DIR"
 cat > "$INIT_DIR/lifeos-unsigned-release.gradle" <<'GR'
 allprojects {
   pluginManager.withPlugin("com.android.application") {
     extensions.getByName("androidComponents").finalizeDsl { ext ->
-      def rel = ext.buildTypes.findByName("release")
-      if (rel != null) rel.signingConfig = null
+      ["release", System.getenv("LIFEOS_BUILD_TYPE")].findAll { it }.unique().each { n ->
+        def bt = ext.buildTypes.findByName(n)
+        if (bt != null) bt.signingConfig = null
+      }
     }
   }
 }
@@ -130,7 +132,10 @@ trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors
 
 source "$TOOLS_DIR/toolchain.sh"
 source "$TOOLS_DIR/selfheal.sh"
-pick_apk() { find "$1" -path '*/outputs/apk/*' -name '*.apk' -path '*release*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-; }
+pick_apk() {   # $2: build type (default release, matched as before)
+  local bt="${2:-release}" pat='*release*'; [[ "$bt" == release ]] || pat="*/$bt/*"
+  find "$1" -path '*/outputs/apk/*' -name '*.apk' -path "$pat" | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-
+}
 wrap_web() {
   local web; web="$(cd "$1" && pwd)"; local name="${APP_NAME:-My App}"
   local slug; slug="$(echo "$name" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9' | cut -c1-20)"; [[ "$slug" =~ ^[a-z] ]] || slug="app$slug"
