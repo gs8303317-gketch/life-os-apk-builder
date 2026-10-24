@@ -5,7 +5,7 @@ import glob, json, os, sys
 rows = []
 for p in sorted(glob.glob(os.path.join(sys.argv[1], "**", "result.json"), recursive=True)):
     rows.append(json.load(open(p)))
-order = ["kotlin", "aegis", "script", "flutter", "expo", "capacitor", "html", "webapp", "github"]
+order = ["kotlin", "aegis", "script", "flutter", "flutter2", "expo", "capacitor", "html", "webapp", "github"]
 rows.sort(key=lambda r: order.index(r["fixture"]) if r["fixture"] in order else 99)
 print("| Project | Result | Type | Build type | versionCode | Package | Label | Signer SHA-256 | Attempts | Size | Time |")
 print("|---|---|---|---|---|---|---|---|---|---|---|")

@@ -6,7 +6,7 @@ signer SHA-256, attempts):
 
 kotlin (Gradle, no wrapper, plus app name/package/icon) · aegis (Aegis 1.17 zip with a
 `deliver` build type, its key left out) · script (repo with its own `scripts/build_apk.sh`) ·
-flutter (no android folder) · expo · capacitor (Vite) · html · webapp (Life OS web app) ·
+flutter (no android folder) · flutter2 (Dart 2 project, pre null safety) · expo · capacitor (Vite) · html · webapp (Life OS web app) ·
 github (android/architecture-samples at a pinned commit).
 
 Everything is signed with `test-key.p12`, a throwaway test key (password `selftest-only`).
