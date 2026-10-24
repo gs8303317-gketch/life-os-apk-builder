@@ -1,4 +1,4 @@
-# Sourced by build.sh. Toolchain resolution (Gradle/JDK/SDK/Node/Flutter), pre-flight and one smart retry.
+# Sourced by build.sh. Toolchain choice (Gradle/JDK/SDK/Flutter), Gradle build and its small retry policy.
 # Requires: log, meta, WORK, SDK.
 
 ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }   # $1 >= $2
@@ -19,15 +19,7 @@ compile_sdk() {
   grep -rhoE "(compileSdk(Version)?\s*(=|\()?\s*|compileSdk(Version)? |release\()['\"]?(android-)?[0-9]{2}" --include='*.gradle' --include='*.gradle.kts' "$1" 2>/dev/null | grep -oE '[0-9]{2}$' | sort -n | tail -1 || true
 }
 
-# Minimum Gradle for an AGP version (from the AGP compatibility table) and the max that is known safe.
-gradle_min_for_agp() {
-  case "$1" in
-    4.*|3.*) echo 6.7.1;; 7.0*) echo 7.0.2;; 7.1*) echo 7.2;; 7.2*) echo 7.3.3;; 7.3*) echo 7.4.2;; 7.4*) echo 7.5;;
-    8.0*) echo 8.0;; 8.1*) echo 8.0;; 8.2*) echo 8.2;; 8.3*) echo 8.4;; 8.4*) echo 8.6;; 8.5*) echo 8.7;; 8.6*) echo 8.7;;
-    8.7*) echo 8.9;; 8.8*) echo 8.10.2;; 8.9*) echo 8.11.1;; 8.10*) echo 8.11.1;; 8.11*) echo 8.13;; 8.12*) echo 8.13;; 8.13*) echo 8.13;;
-    9.0*) echo 9.1.0;; 9.1*) echo 9.1.0;; 9.*) echo 9.3.1;; *) echo 8.10.2;;
-  esac
-}
+# Gradle for projects without a wrapper: a well-tested patch release in the line compatible with their AGP.
 gradle_pick_for_agp() {   # a well-tested patch release in the compatible line
   case "$1" in
     4.*|3.*) echo 6.9.4;; 7.0*|7.1*|7.2*|7.3*|7.4*) echo 7.6.4;;
@@ -36,12 +28,10 @@ gradle_pick_for_agp() {   # a well-tested patch release in the compatible line
     9.0*|9.1*) echo 9.1.0;; 9.*) echo 9.3.1;; *) echo 8.10.2;;
   esac
 }
-gradle_max_for_agp() {    # Gradle 9 drops APIs that older AGP needs
-  case "$1" in 9.*) echo 99;; 8.1[1-3]*) echo 9.9;; 7.*|4.*|3.*) echo 7.99;; *) echo 8.99;; esac
-}
 jdk_for() {   # $1 AGP, $2 Gradle
   local agp="$1" g="$2"
   if [[ -n "$agp" ]] && ! ver_ge "$agp" 7.0; then echo 11
+  elif [[ -n "$g" ]] && ! ver_ge "$g" 7.3; then echo 11   # Gradle older than 7.3 cannot run on JDK 17
   elif [[ -n "$agp" ]] && ! ver_ge "$agp" 8.0; then ver_ge "$g" 7.3 && echo 17 || echo 11
   else echo 17; fi
 }
@@ -106,24 +96,20 @@ resolve_gradle() {
   if [[ -z "$AGP" && "${TYPE:-gradle}" == gradle ]] && ! grep -rqE "com\.android\.tools\.build:gradle" --include='*.gradle' --include='*.gradle.kts' "$root" && grep -rqE "com\.android\.application|android\.application" --include='*.gradle' --include='*.gradle.kts' --include='*.toml' "$root"; then
     AGP="$(inject_defaults "$root" | tail -1)"
   fi
-  local kt; kt="$(kotlin_version "$root")"
-  local wv; wv="$(wrapper_version "$root")"
-  local min max; min="$(gradle_min_for_agp "$AGP")"; max="$(gradle_max_for_agp "$AGP")"
-  local why
-  if [[ -z "$AGP" && -n "$wv" ]]; then GRADLE_VER="$wv"; why="from the project's Gradle wrapper (AGP version is managed by the framework)"
-  elif [[ -n "$wv" ]] && ver_ge "$wv" "$min" && ver_ge "$max" "$wv"; then GRADLE_VER="$wv"; why="from the project's Gradle wrapper"
-  elif [[ -n "$wv" ]]; then GRADLE_VER="$(gradle_pick_for_agp "$AGP")"; why="the wrapper asks for $wv, which does not work with AGP $AGP"
-  else GRADLE_VER="$(gradle_pick_for_agp "$AGP")"; why="no Gradle wrapper; matched to AGP ${AGP:-default}"; fi
-  JDK_VER="$(jdk_for "$AGP" "$GRADLE_VER")"
+  local kt wv why; kt="$(kotlin_version "$root")"; wv="$(wrapper_version "$root")"
+  # The project's own Gradle wrapper is always used. Without the wrapper jar, the version it names is
+  # downloaded; without any wrapper, Gradle is matched to the project's AGP.
+  if [[ -f "$root/gradlew" && -f "$root/gradle/wrapper/gradle-wrapper.jar" ]]; then
+    chmod +x "$root/gradlew"; GRADLE_BIN="$root/gradlew"; GRADLE_VER="${wv:-wrapper}"; why="the project's Gradle wrapper"
+  else
+    if [[ -n "$wv" ]]; then GRADLE_VER="$wv"; why="named by the project's wrapper settings (wrapper jar missing)"
+    else GRADLE_VER="$(gradle_pick_for_agp "$AGP")"; why="no Gradle wrapper; matched to AGP ${AGP:-default}"; fi
+    GRADLE_BIN="$(gradle_dist "$GRADLE_VER")" || { echo "ERROR: Could not download Gradle $GRADLE_VER" >&2; return 1; }
+  fi
+  JDK_VER="$(jdk_for "$AGP" "${wv:-$GRADLE_VER}")"
   if [[ -n "$kt" && -n "$AGP" ]] && ver_ge "$AGP" 8.0 && ! ver_ge "$kt" 1.8; then log "Warning: Kotlin $kt is very old for AGP $AGP; the build may fail. Kotlin 1.9 or newer is recommended."; fi
   log "Toolchain: AGP ${AGP:-unknown}, Kotlin ${kt:-none}, Gradle $GRADLE_VER ($why), JDK $JDK_VER"
   meta toolchain "AGP ${AGP:-?} · Gradle $GRADLE_VER · JDK $JDK_VER"
-  if [[ -f "$root/gradlew" && -f "$root/gradle/wrapper/gradle-wrapper.jar" && "$GRADLE_VER" == "$wv" ]]; then
-    chmod +x "$root/gradlew"; GRADLE_BIN="$root/gradlew"
-  else
-    GRADLE_BIN="$(gradle_dist "$GRADLE_VER")" || { echo "ERROR: Could not download Gradle $GRADLE_VER" >&2; return 1; }
-    if [[ -f "$root/gradlew" ]]; then log "Not using the project's gradlew (wrapper jar missing or version replaced); using Gradle $GRADLE_VER"; fi
-  fi
   return 0
 }
 
@@ -153,58 +139,42 @@ APPLIED=" "
 applied() { [[ "$APPLIED" == *" $1 "* ]]; }
 mark() { APPLIED+="$1 "; }
 
-# Self-heal: pick the next fix for a toolchain/setup failure. Each fix is used at most once.
+# More heap for the Gradle build JVM: the project's own org.gradle.jvmargs with -Xmx raised to at least 5 GB.
+# Passed on the command line for one attempt; project files are not edited.
+bigger_jvmargs() {
+  local cur mx mb=5120; cur="$(sed -n 's/^[[:space:]]*org\.gradle\.jvmargs[[:space:]]*=[[:space:]]*//p' "$1/gradle.properties" 2>/dev/null | tail -1)"
+  mx="$(grep -oE -- '-Xmx[0-9]+[kKmMgG]?' <<<"$cur" | tail -1 | cut -c5-)"
+  case "$mx" in *[gG]) mx=$(( ${mx%?} * 1024 ));; *[mM]) mx=${mx%?};; *[kK]) mx=$(( ${mx%?} / 1024 ));; ?*) mx=$(( mx / 1048576 ));; esac
+  (( ${mx:-0} > mb )) && mb="$mx"
+  cur="$(sed -E 's/(^| )-X(mx|X:MaxMetaspaceSize=)[0-9]+[kKmMgG]?//g' <<<"${cur:--Dfile.encoding=UTF-8}")"
+  echo "-Xmx${mb}m -XX:MaxMetaspaceSize=1g $cur" | tr -s ' '
+}
+# Retry policy for setup failures (not app code). Each fix is used at most once:
+# missing SDK packages/licences, one plain retry for network errors, more memory, and missing template
+# colours in an android/ folder the builder generated itself. Anything else stops with Gradle's own message.
 retry_fix() {
   local root="$1" l="$WORK/gradle.log" v
-  v="$(grep -oE 'Minimum supported Gradle version is [0-9]+(\.[0-9]+)*' "$l" | grep -oE '[0-9]+(\.[0-9]+)*$' | head -1 || true)"
-  if [[ -n "$v" ]] && ! applied "gradle-$v"; then mark "gradle-$v"; log "Fix: the project needs Gradle $v"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
-  if grep -qE 'Unsupported class file major version|requires Java [0-9]+|Android Gradle plugin requires Java|incompatible with Java|Could not determine java version|invalid source release|release version [0-9]+ not supported' "$l"; then
-    v="$(grep -oE 'requires Java [0-9]+' "$l" | grep -oE '[0-9]+' | head -1 || true)"
-    for c in $v 21 17 11; do if [[ "$c" != "$JDK_VER" ]] && ! applied "jdk-$c" && [[ -n "$(jdk_home "$c")" ]]; then mark "jdk-$c"; log "Fix: switching to JDK $c"; JDK_VER="$c"; use_jdk "$c"; return 0; fi; done
-  fi
   if grep -qE "Failed to find (target with hash string|Platform SDK|Build Tools)|failed to find target|SDK location not found|not accepted the license|licen[cs]es? .*not.*accepted|NDK .*not (installed|configured)|CMake .*not found" "$l" && ! applied sdk; then
     mark sdk; log "Fix: installing missing Android SDK packages and accepting licences"; accept_licenses
     for v in $(grep -oE "android-[0-9]{2}" "$l" | sort -u); do ensure_sdk_package "platforms;$v"; done
     for v in $(grep -oE "Build Tools revision [0-9]+(\.[0-9]+)*" "$l" | grep -oE '[0-9]+(\.[0-9]+)*$' | sort -u); do ensure_sdk_package "build-tools;$v"; done
     for v in $(grep -oE "NDK .*[0-9]+\.[0-9]+\.[0-9]+" "$l" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u); do ensure_sdk_package "ndk;$v"; done
     echo "sdk.dir=$SDK" > "$root/local.properties"; return 0; fi
-  if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Daemon .*disappeared|Expiring Daemon|Gradle build daemon disappeared|garbage collector is thrashing|daemon has been stopped|Killed' "$l" && ! applied memory; then
-    mark memory; log "Fix: giving Gradle more memory"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\nkotlin.daemon.jvmargs=-Xmx2g\norg.gradle.workers.max=2\n' >> "$root/gradle.properties"; return 0; fi
-  if grep -qE 'SigningConfig|signing config|Keystore file .* not found|keystore.*(not found|was tampered)|validateSigning' "$l" && ! applied nosign; then
-    mark nosign; log "Fix: removing the project's own signing setup (Life OS signs the APK)"
-    sed -i -E '/^\s*signingConfig\s*(=)?\s*signingConfigs\./d' $(find "$root" -name 'build.gradle*' -not -path '*/build/*') 2>/dev/null || true; return 0; fi
-  if grep -qE 'Could not (resolve|GET|HEAD|download)|Read timed out|Connection reset|Received status code (5[0-9]{2}|429)|Could not find [a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+' "$l" && ! applied mirrors; then
-    mark mirrors; log "Fix: adding fallback Maven repositories and refreshing dependencies"
-    cat > "$INIT_DIR/lifeos-mirrors.gradle" <<'GR'
-def extra = { r -> r.google(); r.mavenCentral(); r.maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }; r.maven { url "https://jitpack.io" }; r.gradlePluginPortal() }
-settingsEvaluated { s -> s.pluginManagement.repositories(extra); try { s.dependencyResolutionManagement.repositories(extra) } catch (ignored) {} }
-allprojects { buildscript.repositories(extra); try { repositories(extra) } catch (ignored) {} }
-GR
-    EXTRA_ARGS="--refresh-dependencies"; return 0; fi
-  if grep -qE 'Unsupported Gradle|is incompatible with Gradle|was compiled with an incompatible version|No signature of method|Could not find method .* for arguments|Could not get unknown property|has been removed|is not supported by this version|API .* is obsolete|Unable to load class' "$l"; then
-    for v in "$(gradle_pick_for_agp "$AGP")" "$(gradle_min_for_agp "$AGP")" 8.10.2 8.14.3; do
-      if [[ "$v" != "$GRADLE_VER" ]] && ! applied "gradle-$v"; then mark "gradle-$v"; log "Fix: trying Gradle $v (matches AGP ${AGP:-default})"; GRADLE_VER="$v"; GRADLE_BIN="$(gradle_dist "$v")"; return 0; fi
-    done
-  fi
-  if grep -qE "Kotlin.*(incompatible|Incompatible)|Module was compiled with an incompatible version of Kotlin|kotlin.*metadata.*version" "$l" && ! applied kotlin; then
-    mark kotlin; log "Fix: suppressing Kotlin/Compose version-compatibility checks"
-    printf '\nkotlin.suppressKotlinVersionCompatibilityCheck=true\nandroid.suppressUnsupportedCompileSdk=36\n' >> "$root/gradle.properties"; return 0; fi
-  # Unknown setup failure: one clean attempt with refreshed dependencies and without the configuration cache.
-  # Builder-generated native project (expo prebuild / Capacitor wrap) missing template colours, e.g. splashscreen_background.
+  if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Gradle build daemon disappeared|daemon disappeared unexpectedly|garbage collector is thrashing|Killed' "$l" && ! applied memory; then
+    mark memory; JVMARGS="$(bigger_jvmargs "$root")"; log "Fix: more memory for the Gradle build (org.gradle.jvmargs=$JVMARGS)"; return 0; fi
+  if grep -qE 'Could not (GET|HEAD|download)|Read timed out|Connect(ion)? timed out|Connection reset|Received status code (5[0-9]{2}|429)|Remote host terminated the handshake|Could not resolve all .* (because|for) .*(timed out|refused)' "$l" && ! applied network; then
+    mark network; log "Fix: network error while downloading dependencies; retrying once"; sleep 15; return 0; fi
+  # android/ generated by the builder (expo prebuild / web wrap) missing template colours, e.g. splashscreen_background.
   if [[ -n "${GENERATED_ANDROID:-}" ]] && grep -qE "resource color/[A-Za-z0-9_]+ .*not found" "$l" && ! applied colors; then
     mark colors; local vals="$root/app/src/main/res/values/colors.xml" c
     [[ -f "$vals" ]] || printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n</resources>\n' > "$vals"
     for c in $(grep -oE "resource color/[A-Za-z0-9_]+ " "$l" | awk -F/ '{print $2}' | sort -u); do
       grep -q "name=\"$c\"" "$vals" || sed -i "s#</resources>#  <color name=\"$c\">\#FFFFFF</color>\n</resources>#" "$vals"; done
     log "Fix: the generated native project is missing template colours; adding defaults to generated colors.xml (temporary copy)"; return 0; fi
-  # Unknown setup failure: generic fallbacks, one at a time.
-  if ! applied clean; then mark clean; log "Fix: clean retry with refreshed dependencies"; EXTRA_ARGS="--refresh-dependencies --no-configuration-cache --no-build-cache"; return 0; fi
-  if ! applied memory; then mark memory; log "Fix: giving Gradle more memory"; printf '\norg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8\n' >> "$root/gradle.properties"; return 0; fi
-  for c in 21 17; do if [[ "$c" != "$JDK_VER" ]] && ! applied "jdk-$c" && [[ -n "$(jdk_home "$c")" ]]; then mark "jdk-$c"; log "Fix: trying JDK $c"; JDK_VER="$c"; use_jdk "$c"; return 0; fi; done
   return 1
 }
 
-EXTRA_ARGS=""
+JVMARGS=""
 # Optimized build type a project asks for itself. Only plain Gradle projects (not generated wrappers).
 # Explicit opt-in only: a `lifeos.buildType` file or `lifeos.buildType=<name>` in gradle.properties,
 # or a build type literally named "deliver" declared in the project's own Gradle files.
@@ -230,18 +200,17 @@ optimized_build_type() {
   return 0
 }
 
-# Gradle build with the self-heal retry loop. $1 root, $2 Gradle task.
+# Gradle build with the retry policy above. $1 root, $2 Gradle task.
 gradle_attempts() {
-  local root="$1" task="$2" attempt=1 max=4
+  local root="$1" task="$2" attempt=1 max=3
   while true; do
-    log "ATTEMPT $attempt/$max: $task, Gradle $GRADLE_VER, JDK $JDK_VER${EXTRA_ARGS:+, $EXTRA_ARGS}"
-    # shellcheck disable=SC2086
-    if run_gradle "$root" "$task" $EXTRA_ARGS; then break; fi
+    log "ATTEMPT $attempt/$max: $task, Gradle $GRADLE_VER, JDK $JDK_VER"
+    if run_gradle "$root" "$task" ${JVMARGS:+"-Dorg.gradle.jvmargs=$JVMARGS"}; then break; fi
     meta attempts "$attempt"
     if is_code_error; then
       log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code, so it will not retry."; meta failure_kind code; return 2
     fi
-    if (( attempt >= max )); then log "STOP: still failing after $attempt attempts with different toolchains."; return 1; fi
+    if (( attempt >= max )); then log "STOP: still failing after $attempt attempts."; return 1; fi
     if ! retry_fix "$root"; then log "STOP: no further automatic fix is known for this error."; return 1; fi
     attempt=$((attempt + 1))
   done

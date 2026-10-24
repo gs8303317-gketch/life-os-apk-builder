@@ -189,7 +189,7 @@ allprojects {
 GR
   log "App details: package id $LIFEOS_PACKAGE (build copy only)"
 fi
-trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-mirrors.gradle" "$INIT_DIR/lifeos-version.gradle" "$INIT_DIR/lifeos-package.gradle"' EXIT
+trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-version.gradle" "$INIT_DIR/lifeos-package.gradle"' EXIT
 
 source "$TOOLS_DIR/toolchain.sh"
 source "$TOOLS_DIR/selfheal.sh"
