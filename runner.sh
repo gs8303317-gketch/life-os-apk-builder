@@ -79,7 +79,7 @@ for try in 1 2 3 4 5 6; do
   sleep $(( try * 5 ))
   SRC_URL="$(jq -n --arg id "$BUILD_ID" '{action:"source_url",build_id:$id}' | call | jq -r '.url // empty')" || true
 done
-[[ -f "$JOB/source.zip" && ( -z "$SRC_BYTES" || "$(stat -c %s "$JOB/source.zip")" == "$SRC_BYTES" ) ]] || fail "Could not download the project zip."
+[[ -f "$JOB/source.zip" && ( -z "$SRC_BYTES" || "$(stat -c %s "$JOB/source.zip")" == "$SRC_BYTES" ) ]] || fail "Could not download the project file."
 unset START SRC_URL
 export LIFEOS_DELETE_ZIP=1
 

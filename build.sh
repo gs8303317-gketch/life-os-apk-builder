@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Detects an Android project type in a source zip, builds a release APK and signs it.
-# Usage: build.sh <source.zip> <out.apk>
+# Usage: build.sh <source archive: .zip, .tar.gz, .7z or .rar> <out.apk>
 # Env: KS_FILE KS_STORE_PASS KS_ALIAS KS_KEY_PASS, APP_NAME (optional), ANDROID_SDK_ROOT, JAVA_HOME
 # Writes the detected type to $OUT_META (key=value lines) when set.
 set -euo pipefail
@@ -14,25 +14,82 @@ meta() { [[ -n "${OUT_META:-}" ]] && printf '%s=%q\n' "$1" "$2" >> "$OUT_META" |
 log() { echo "==> $*"; }
 
 log "Unpacking source"
+# The project file can be .zip, .tar.gz/.tgz (or plain .tar), .7z or .rar; the format is read from the
+# file's first bytes, not its name (Life OS stores every upload as source.zip).
 python3 - "$SRC_ZIP" "$SRC" <<'PY'
-import sys, zipfile, os, stat
-import shutil
-z = zipfile.ZipFile(sys.argv[1]); dest = os.path.realpath(sys.argv[2])
-# The only size limit is the build machine's disk: the unpacked files plus room for the build itself.
+import os, shutil, stat, subprocess, sys, tarfile, zipfile
+src, dest = sys.argv[1], os.path.realpath(sys.argv[2])
 GB = 1024**3
-unpacked = sum(i.file_size for i in z.infolist())
-free = shutil.disk_usage(dest).free + (os.path.getsize(sys.argv[1]) if os.environ.get("LIFEOS_DELETE_ZIP") else 0)
-need = unpacked + max(4 * GB, unpacked)
-print(f"==> Project unpacks to {unpacked / GB:.2f} GB; {free / GB:.1f} GB free on the build machine")
-if need > free:
-    raise SystemExit(f"==> TOO BIG: This project needs about {need / GB:.1f} GB of space to build (its files unpack to {unpacked / GB:.1f} GB), but the build machine has {free / GB:.1f} GB. Remove files the app does not need (for example build folders, node_modules or large videos) and try again.")
-for i in z.infolist():
-    p = os.path.realpath(os.path.join(dest, i.filename))
-    if not p.startswith(dest + os.sep) and p != dest: raise SystemExit(f"Unsafe path in zip: {i.filename}")
-    if stat.S_ISLNK(i.external_attr >> 16): continue
-    z.extract(i, dest)
-    mode = (i.external_attr >> 16) & 0o777
-    if mode and not i.is_dir(): os.chmod(p, mode | 0o600)
+with open(src, "rb") as f: head = f.read(8)
+
+def inside(path):
+    p = os.path.realpath(os.path.join(dest, path))
+    return p == dest or p.startswith(dest + os.sep)
+
+def check_space(unpacked):
+    # The only size limit is the build machine's disk: the unpacked files plus room for the build itself.
+    free = shutil.disk_usage(dest).free + (os.path.getsize(src) if os.environ.get("LIFEOS_DELETE_ZIP") else 0)
+    need = unpacked + max(4 * GB, unpacked)
+    print(f"==> Project unpacks to {unpacked / GB:.2f} GB; {free / GB:.1f} GB free on the build machine")
+    if need > free:
+        raise SystemExit(f"==> TOO BIG: This project needs about {need / GB:.1f} GB of space to build (its files unpack to {unpacked / GB:.1f} GB), but the build machine has {free / GB:.1f} GB. Remove files the app does not need (for example build folders, node_modules or large videos) and try again.")
+
+def unpack_zip():
+    z = zipfile.ZipFile(src)
+    check_space(sum(i.file_size for i in z.infolist()))
+    for i in z.infolist():
+        if not inside(i.filename): raise SystemExit(f"Unsafe path in zip: {i.filename}")
+        if stat.S_ISLNK(i.external_attr >> 16): continue
+        z.extract(i, dest)
+        mode = (i.external_attr >> 16) & 0o777
+        if mode and not i.is_dir(): os.chmod(os.path.join(dest, i.filename), mode | 0o600)
+
+def unpack_tar():
+    with tarfile.open(src, "r:*") as t:
+        members = [m for m in t.getmembers() if m.isfile() or m.isdir()]  # links and devices are skipped, like in zips
+        check_space(sum(m.size for m in members))
+        for m in members:
+            if not inside(m.name): raise SystemExit(f"Unsafe path in archive: {m.name}")
+            m.mode = (m.mode | 0o600) & 0o777 if m.isfile() else 0o755
+            try: t.extract(m, dest, set_attrs=m.isfile(), filter="data")
+            except TypeError: t.extract(m, dest, set_attrs=m.isfile())
+
+def unpack_7z(kind):
+    tool = next((t for t in ("7zz", "7z", "7za") if shutil.which(t)), None)
+    if not tool: raise SystemExit(f"==> UNSUPPORTED ARCHIVE: The build machine cannot open .{kind} files. Upload the project as a .zip instead.")
+    # -p stops a password prompt: password-protected archives fail with a clear message instead of waiting.
+    run = lambda *a: subprocess.run([tool, *a, "-pLIFEOS-NO-PASSWORD", "-bd", src], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    locked = lambda r: "wrong password" in (r.stderr + r.stdout).lower()
+    listing = run("l", "-slt", "-ba")
+    if listing.returncode != 0:
+        if locked(listing): raise SystemExit("==> PASSWORD ARCHIVE: This archive is password-protected. Upload it without a password.")
+        raise SystemExit(f"==> BAD ARCHIVE: The .{kind} file could not be read. It may be damaged; create it again or upload a .zip.")
+    sizes = [int(l.split("=", 1)[1]) for l in listing.stdout.splitlines() if l.startswith("Size = ") and l.split("=", 1)[1].strip().isdigit()]
+    check_space(sum(sizes))
+    out = run("x", "-y", f"-o{dest}")
+    errors = [l for l in (out.stderr + out.stdout).splitlines() if l.startswith("ERROR:")]
+    # 7-Zip refuses links that point outside the project and leaves an empty file in their place: remove it.
+    ignored = [l.split(" : ")[1] for l in errors if "Dangerous link path was ignored" in l and l.count(" : ") >= 2]
+    if out.returncode != 0 and (locked(out) or len(ignored) != len(errors) or not errors):
+        if locked(out): raise SystemExit("==> PASSWORD ARCHIVE: This archive is password-protected. Upload it without a password.")
+        raise SystemExit(f"==> BAD ARCHIVE: The .{kind} file could not be unpacked. It may be damaged; create it again or upload a .zip.")
+    for rel in ignored:
+        p = os.path.join(dest, rel)
+        if inside(rel) and os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) == 0: os.unlink(p)
+    # Same rules as zips: no links, nothing outside the project folder.
+    for root, dirs, files in os.walk(dest):
+        for n in dirs + files:
+            p = os.path.join(root, n)
+            if os.path.islink(p): os.unlink(p); dirs[:] = [d for d in dirs if d != n]
+            elif not os.path.realpath(p).startswith(dest + os.sep): raise SystemExit(f"Unsafe path in archive: {p}")
+
+if head[:4] in (b"PK\x03\x04", b"PK\x05\x06"): unpack_zip()
+elif head[:6] == b"7z\xbc\xaf\x27\x1c": unpack_7z("7z")
+elif head[:6] == b"Rar!\x1a\x07": unpack_7z("rar")
+elif head[:2] == b"\x1f\x8b": unpack_tar()
+elif zipfile.is_zipfile(src): unpack_zip()
+elif tarfile.is_tarfile(src): unpack_tar()
+else: raise SystemExit("==> UNSUPPORTED ARCHIVE: The project file is not a .zip, .tar.gz, .7z or .rar archive.")
 PY
 # On the builder the downloaded zip is no longer needed once unpacked; free its space.
 [[ -n "${LIFEOS_DELETE_ZIP:-}" ]] && rm -f "$SRC_ZIP"
@@ -53,6 +110,13 @@ find_gradle_root() {
   for d in . android app/android; do
     [[ -f "$d/gradlew" || -f "$d/settings.gradle" || -f "$d/settings.gradle.kts" || -f "$d/build.gradle" || -f "$d/build.gradle.kts" ]] && { echo "$d"; return; }
   done
+  # Android project kept in a deeper subfolder (e.g. a repo with mobile/MyApp/): shallowest settings.gradle
+  # whose folder builds an Android app.
+  local f dir
+  while IFS= read -r f; do
+    dir="$(dirname "$f")"
+    grep -rqs --include='*.gradle' --include='*.gradle.kts' --include='*.toml' 'com.android' "$dir" && { echo "$dir"; return; }
+  done < <(find . -mindepth 2 -maxdepth 4 \( -name node_modules -o -name build -o -name .git \) -prune -o \( -name settings.gradle -o -name settings.gradle.kts \) -print 2>/dev/null | awk '{print gsub("/","/"), $0}' | sort -n | cut -d' ' -f2-)
   return 1
 }
 find_script() { for s in scripts/build_apk.sh build_apk.sh scripts/build-apk.sh build-apk.sh; do [[ -f "$s" ]] && { echo "$s"; return; }; done; return 1; }
