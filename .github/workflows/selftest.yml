@@ -28,7 +28,7 @@ jobs:
         env:
           WANT: ${{ inputs.fixtures }}
         run: |
-          all='kotlin,aegis,script,flutter,flutter2,expo,capacitor,html,webapp,github'
+          all='kotlin,aegis,script,flutter,flutter2,expo,capacitor,html,webapp,github,memory'
           [[ -z "$WANT" || "$WANT" == all ]] && WANT="$all"
           echo "fixtures=$(jq -cn --arg w "$WANT" '$w | split(",") | map(gsub("^ +| +$"; "")) | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
   unit:

@@ -10,10 +10,15 @@ WORK="$(mktemp -d)"; SRC="$WORK/source.zip"; LOG="$OUT/build.log"; META="$WORK/m
 
 case "$NAME" in
   aegis) cp "$FIX/aegis.zip" "$SRC";;
+  memory) # The kotlin project with far too little Gradle heap: checks the memory retry.
+     cp -r "$FIX/kotlin" "$WORK/memory" && sed -i 's/-Xmx2g/-Xmx64m -XX:MaxMetaspaceSize=96m/' "$WORK/memory/gradle.properties"
+     FIXDIR="$WORK/memory";;
   github) curl -fsSL --retry 3 -o "$SRC" "https://codeload.github.com/${GITHUB_FIXTURE%@*}/zip/${GITHUB_FIXTURE#*@}";;
-  *) [[ -d "$FIX/$NAME" ]] || { echo "Unknown fixture $NAME" >&2; exit 2; }
+  *) [[ -d "$FIX/$NAME" ]] || { echo "Unknown fixture $NAME" >&2; exit 2; }; FIXDIR="$FIX/$NAME";;
+esac
+if [[ -n "${FIXDIR:-}" ]]; then
      # Same layout as an upload: one top folder, hidden files included.
-     python3 - "$FIX/$NAME" "$SRC" "$NAME" <<'PY'
+     python3 - "$FIXDIR" "$SRC" "$NAME" <<'PY'
 import os, sys, zipfile
 src, out, top = sys.argv[1:4]
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -23,8 +28,7 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             info = zipfile.ZipInfo.from_file(p, os.path.join(top, os.path.relpath(p, src)))
             z.writestr(info, open(p, "rb").read(), zipfile.ZIP_DEFLATED)
 PY
-     ;;
-esac
+fi
 
 # Inputs Life OS sends with every build.
 export APP_NAME="Selftest $NAME" LIFEOS_MIN_VERSION_CODE=5 LIFEOS_LABEL="" LIFEOS_PACKAGE="" LIFEOS_ICON="" OUT_META="$META"
