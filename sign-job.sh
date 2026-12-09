@@ -39,8 +39,9 @@ finish() {
   jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
     --arg pt "${M[project_type]:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg vc "${version_code:-}" --arg tc "${M[toolchain]:-}" --arg bt "${M[build_type]:-}" \
     --arg att "$(( M[attempts] + M[extra_attempts] ))" --arg size "${APK_SIZE:-0}" --arg smk "${SMOKE:-}" \
-    '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,build_type:$bt,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber)}' | call >/dev/null || true
-}
+    --arg min_sdk "${min_sdk:-}" --arg target_sdk "${target_sdk:-}" --arg abis "${abis:-}" --arg perms "${permissions:-}" \
+    '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,build_type:$bt,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber),min_sdk:($min_sdk|tonumber? // null),target_sdk:($target_sdk|tonumber? // null),abis:($abis|split(",")|map(select(length>0))),permissions:($perms|split(",")|map(select(length>0)))}' | call >/dev/null || true
+    }
 fail() { echo "ERROR: $1" >> "$LOG"; finish failed "$1"; exit 1; }
 
 # Straight to storage: one upload for normal APKs, equal parts (each retried on its own) for large ones.
@@ -94,6 +95,7 @@ bash "$(dirname "$0")/sign.sh" "$JOB/unsigned.apk" "$JOB/app.apk" >> "$LOG" 2>&1
 rm -f "$KS_FILE"; unset KS_STORE_PASS KS_KEY_PASS
 mget() { sed -n "s/^$1=//p" "$OUT_META" | tail -1; }
 cert_sha256="$(mget cert_sha256)" version_name="$(mget version_name)" version_code="$(mget version_code)"
+min_sdk="$(mget min_sdk)" target_sdk="$(mget target_sdk)" abis="$(mget abis)" permissions="$(mget permissions)"
 APK_SIZE="$(stat -c %s "$JOB/app.apk")"
 upload_apk
 # The launch test runs in the next job (emulator); hand the signed APK over.
