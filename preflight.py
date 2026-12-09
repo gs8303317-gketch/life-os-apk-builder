@@ -28,7 +28,7 @@ def walk(exts):
 
 def read(p):
     try:
-        with open(p, encoding="utf-8", errors="replace") as fh:
+        with open(p, encoding="utf-8-sig", errors="replace") as fh:
             return fh.read()
     except OSError:
         return ""
@@ -51,14 +51,15 @@ def balance(path):
 
 
 def check_merge_conflicts(paths):
-    marker_re = re.compile(r"^(<{7} |={7}$|>{7} )", re.M)
+    start_re = re.compile(r"^<{7} ", re.M)
+    end_re = re.compile(r"^(?:={7}$|>{7} )", re.M)
     found = 0
     for p in paths:
         src = read(p)
-        m = marker_re.search(src)
-        if m:
+        m = start_re.search(src)
+        if m and end_re.search(src, m.end()):
             line_no = src.count("\n", 0, m.start()) + 1
-            issues.append(f"{rel(p)}:{line_no} contains unresolved Git merge conflict markers ('{m.group(1).strip()}').")
+            issues.append(f"{rel(p)}:{line_no} contains unresolved Git merge conflict markers.")
             found += 1
             if found >= 10:
                 return
