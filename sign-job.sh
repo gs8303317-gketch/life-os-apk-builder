@@ -104,7 +104,7 @@ if [[ -n "${SMOKE_DIR:-}" ]]; then
     echo "==> Skipping x86_64 launch test (APK is ARM-only: $abis)" >> "$LOG"
     SMOKE=skipped
   else
-    mkdir -p" $SMOKE_DIR" && cp "$JOB/app.apk" "$SMOKE_DIR/app.apk" && SMOKE=pending && [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "smoke=yes" >> "$GITHUB_OUTPUT"
+    mkdir -" "$SMOKE_DIR" && cp "$JOB/app.apk" "$SMOKE_DIR/app.apk" && SMOKE=pending && [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "smoke=yes" >> "$GITHUB_OUTPUT"
   fi
 fi  
 finish done
