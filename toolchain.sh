@@ -145,7 +145,7 @@ prepare_sdk() {
 
 run_gradle() {
   local root="$1"; shift
-  (cd "$root" && "$GRADLE_BIN" --no-daemon --stacktrace "$@") 2>&1 | tee "$WORK/gradle.log"
+  (cd "$root" && "$GRADLE_BIN" --no-daemon --parallel --build-cache  --stacktrace "$@") 2>&1 | tee "$WORK/gradle.log"
   return "${PIPESTATUS[0]}"
 }
 
