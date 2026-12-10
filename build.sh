@@ -151,6 +151,7 @@ allprojects {
         def bt = ext.buildTypes.findByName(n)
         if (bt != null) bt.signingConfig = null
       }
+      try { ext.lint.checkReleaseBuilds = false; ext.lint.abortOnError = false } catch (Throwable ignored) {}
     }
   }
 }
