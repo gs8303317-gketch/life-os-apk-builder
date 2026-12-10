@@ -99,5 +99,12 @@ min_sdk="$(mget min_sdk)" target_sdk="$(mget target_sdk)" abis="$(mget abis)" pe
 APK_SIZE="$(stat -c %s "$JOB/app.apk")"
 upload_apk
 # The launch test runs in the next job (emulator); hand the signed APK over.
-if [[ -n "${SMOKE_DIR:-}" ]]; then mkdir -p "$SMOKE_DIR" && cp "$JOB/app.apk" "$SMOKE_DIR/app.apk" && SMOKE=pending && [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "smoke=yes" >> "$GITHUB_OUTPUT"; fi
+if [[ -n "${SMOKE_DIR:-}" ]]; then 
+  if [[ -n "${abis:-}" && "$abis" != "universal" && ! ",$abis," =~ ,(x86_64|x86), ]]; then
+    echo "==> Skipping x86_64 launch test (APK is ARM-only: $abis)" >> "$LOG"
+    SMOKE=skipped
+  else
+    mkdir -p" $SMOKE_DIR" && cp "$JOB/app.apk" "$SMOKE_DIR/app.apk" && SMOKE=pending && [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "smoke=yes" >> "$GITHUB_OUTPUT"
+  fi
+fi  
 finish done
