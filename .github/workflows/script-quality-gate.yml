@@ -1,0 +1,46 @@
+name: Script Quality Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '**.sh'
+      - '**.py'
+      - '.github/workflows/script-quality-gate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: script-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-scripts:
+    name: Shell & Python Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check Bash syntax & ShellCheck errors
+        run: |
+          shopt -s globstar nullglob
+          scripts=(**/*.sh)
+          if [ ${#scripts[@]} -gt 0 ]; then
+            for f in "${scripts[@]}"; do
+              echo "Checking $f"
+              bash -n "$f"
+            done
+            shellcheck --severity=error "${scripts[@]}"
+          fi
+
+      - name: Check Python syntax
+        run: |
+          shopt -s globstar nullglob
+          pyfiles=(**/*.py)
+          if [ ${#pyfiles[@]} -gt 0 ]; then
+            python3 -m py_compile "${pyfiles[@]}"
+          fi
