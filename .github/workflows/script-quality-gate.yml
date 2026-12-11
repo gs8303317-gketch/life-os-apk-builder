@@ -34,7 +34,7 @@ jobs:
               echo "Checking $f"
               bash -n "$f"
             done
-            shellcheck --severity=error "${scripts[@]}"
+            shellcheck --shell=bash --severity=error "${scripts[@]}"
           fi
 
       - name: Check Python syntax
