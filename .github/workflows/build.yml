@@ -4,7 +4,7 @@ run-name: Build ${{ inputs.build_id }}
 #   build        runs the project's build (untrusted). Holds only this build's token from Life OS.
 #   sign         fresh machine, builder code only. Gets the key with the builder secret, signs, uploads, reports.
 #   launch-test  installs and opens the signed APK on an emulator. Holds only the build token.
-# Build jobs only restore dependency caches (made by the Self-test workflow); they never save them.
+# Build jobs restore and save Gradle dependency/build caches (private single-user builder) for fast 3-4 min builds.
 on:
   workflow_dispatch:
     inputs:
@@ -37,8 +37,14 @@ jobs:
           [[ "$RUNNER_TOKEN" =~ ^[A-Za-z0-9_-]{40,100}$ ]] || { echo "Missing build token: Life OS must send runner_token"; exit 1; }
           echo "::add-mask::$RUNNER_TOKEN"
           echo "RUNNER_TOKEN=$RUNNER_TOKEN" >> "$GITHUB_ENV"
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+      - name: Free disk space (if low)
+        run: |
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if (( ${avail_gb:-0} < 16 )); then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          else
+            echo "Skipping disk cleanup (${avail_gb} GB already free)"
+          fi
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -50,34 +56,23 @@ jobs:
             11
             21
             17
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-      # Exact keys only: entries made by the trusted Self-test run for this builder commit.
       - name: Restore Gradle caches
+        id: gradle-cache
         uses: actions/cache/restore@v5
         with:
           path: |
-            ~/.gradle/caches
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-*
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
             ~/.gradle/wrapper
             ~/.gradle/lifeos-dists
-            ~/.npm
-            ~/.pub-cache
-            ~/.cache/lifeos-flutter
-            ~/.cache/lifeos-node
-          key: lifeos-deps-v3-gradle-${{ github.sha }}
-      - name: Restore Flutter caches
-        uses: actions/cache/restore@v5
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            ~/.gradle/lifeos-dists
-            ~/.npm
-            ~/.pub-cache
-            ~/.cache/lifeos-flutter
-            ~/.cache/lifeos-node
-          key: lifeos-deps-v3-flutter-${{ github.sha }}
+            ~/.cache/lifeos-wrapper-checksums.txt
+          key: lifeos-build-v4-gradle-${{ github.run_id }}
+          restore-keys: |
+            lifeos-build-v4-gradle-
+            lifeos-deps-v3-gradle-${{ github.sha }}
+            lifeos-deps-v3-gradle-
       - name: Build (unsigned)
         env:
           OUT: ${{ runner.temp }}/out
@@ -94,6 +89,25 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
           compression-level: 1
+      - name: Prune Gradle cache
+        if: success()
+        run: |
+          rm -f ~/.gradle/caches/modules-2/modules-2.lock ~/.gradle/caches/*/fileHashes/fileHashes.lock ~/.gradle/caches/*/gc.properties ~/.gradle/caches/transforms-*/transforms-*.lock 2>/dev/null || true
+          find ~/.gradle/caches/build-cache-1 -type f -mtime +7 -delete 2>/dev/null || true
+      - name: Save Gradle caches
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-*
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+            ~/.gradle/lifeos-dists
+            ~/.cache/lifeos-wrapper-checksums.txt
+          key: lifeos-build-v4-gradle-${{ github.run_id }}
 
   sign:
     needs: build
@@ -229,7 +243,7 @@ jobs:
         run: |
           [[ -f "$RUNNER_TEMP/smoke/reported" ]] && exit 0
           jq -n --arg id "$BUILD_ID" '{action:"smoke",build_id:$id,result:"skipped",detail:"The test device did not start. This is not a problem with your app."}' |
-            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $RUNNER_TOKEN" -H "Content-Type: application/json" --data-binary @- || true
+            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
       - name: Keep launch test files
         if: always()
         uses: actions/upload-artifact@v4

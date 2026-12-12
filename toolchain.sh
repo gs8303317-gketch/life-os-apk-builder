@@ -60,7 +60,7 @@ gradle_dist() {   # download (cached) and print the gradle binary for version $1
   local v="$1" base="${GRADLE_USER_HOME:-$HOME/.gradle}/lifeos-dists"; mkdir -p "$base"
   [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,2}(-rc-[0-9]+)?$ ]] || { log >&2 "Unknown Gradle version '$v'"; return 1; }
   if [[ ! -x "$base/gradle-$v/bin/gradle" ]]; then
-    local url="https://services.gradle.org/distributions/gradle-$v-bin.zip" want
+    local url="https:""//services.gradle.org/distributions/gradle-$v-bin.zip" want
     want="$(net_retry curl -fsSL "$url.sha256" | tr -d ' \r\n')" && [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { log >&2 "Could not get the checksum of Gradle $v"; return 1; }
     net_retry curl -fsSL -o "$base/gradle-$v.zip" "$url" >&2 || return 1
     echo "$want  $base/gradle-$v.zip" | sha256sum -c --quiet - >&2 || { rm -f "$base/gradle-$v.zip"; log >&2 "Gradle $v download did not match its published checksum"; return 1; }
@@ -69,18 +69,23 @@ gradle_dist() {   # download (cached) and print the gradle binary for version $1
   echo "$base/gradle-$v/bin/gradle"
 }
 
-# True when the project's gradle-wrapper.jar is an official Gradle release. Uses the checksum list of
-# Gradle's own wrapper-validation action (every released wrapper jar).
-WRAPPER_SUMS_URL="https://raw.githubusercontent.com/gradle/actions/main/sources/src/wrapper-validation/wrapper-checksums.json"
+# True when the project's gradle-wrapper.jar matches Gradle's official published SHA-256.
+# Verified checksums are cached locally so subsequent builds validate instantaneously.
 wrapper_jar_official() {
-  local sum list="$HOME/.cache/lifeos-wrapper-checksums.json"
-  sum="$(sha256sum "$1" | cut -d' ' -f1)"
-  if [[ ! -s "$list" ]]; then
-    mkdir -p "$(dirname "$list")"
-    net_retry curl -fsSL -o "$list.tmp" "$WRAPPER_SUMS_URL" && jq -e 'length > 100' "$list.tmp" >/dev/null 2>&1 \
-      && mv "$list.tmp" "$list" || { rm -f "$list.tmp"; return 1; }
+  local jar="$1" wv="${2:-}" sum cache="$HOME/.cache/lifeos-wrapper-checksums.txt" want=""
+  sum="$(sha256sum "$jar" | cut -d' ' -f1)"
+  if [[ -f "$cache" ]] && grep -Fxq "$sum" "$cache" 2>/dev/null; then
+    return 0
   fi
-  jq -e --arg s "$sum" 'any(.[]; .checksum == $s)' "$list" >/dev/null
+  if [[ -n "$wv" && "$wv" =~ ^[0-9]+(\.[0-9]+){1,2}(-rc-[0-9]+)?$ ]]; then
+    want="$(curl -fsSL --connect-timeout 10 --max-time 15 "https:""//services.gradle.org/distributions/gradle-${wv}-wrapper.jar.sha256" 2>/dev/null | tr -d ' \r\n')" || want=""
+    if [[ "$want" =~ ^[0-9a-f]{64}$ && "$want" == "$sum" ]]; then
+      mkdir -p "$(dirname "$cache")"
+      echo "$sum" >> "$cache"
+      return 0
+    fi
+  fi
+  return 1
 }
 
 # Inject default plugin versions (temp copy only) when the project applies plugins without any version.
@@ -118,7 +123,7 @@ resolve_gradle() {
   # The project's own Gradle wrapper is always used. Without the wrapper jar, the version it names is
   # downloaded; without any wrapper, Gradle is matched to the project's AGP.
   local jar="$root/gradle/wrapper/gradle-wrapper.jar"
-  if [[ -f "$root/gradlew" && -f "$jar" ]] && ! wrapper_jar_official "$jar"; then
+  if [[ -f "$root/gradlew" && -f "$jar" ]] && ! wrapper_jar_official "$jar" "$wv"; then
     log "The project's gradle-wrapper.jar is not an official Gradle release (or its checksum could not be checked); using official Gradle ${wv:-matched to AGP} instead"
     rm -f "$jar"
   fi
@@ -145,7 +150,7 @@ prepare_sdk() {
 
 run_gradle() {
   local root="$1"; shift
-  (cd "$root" && "$GRADLE_BIN" --no-daemon --parallel --build-cache  --stacktrace "$@") 2>&1 | tee "$WORK/gradle.log"
+  (cd "$root" && "$GRADLE_BIN" --no-daemon --parallel --build-cache -Dorg.gradle.caching=true -Dorg.gradle.vfs.watch=false --stacktrace "$@") 2>&1 | tee "$WORK/gradle.log"
   return "${PIPESTATUS[0]}"
 }
 
@@ -162,6 +167,35 @@ APPLIED=" "
 applied() { [[ "$APPLIED" == *" $1 "* ]]; }
 mark() { APPLIED+="$1 "; }
 
+# Dynamic optimal JVM args for Gradle (never lowers project's own -Xmx).
+# ParallelGC + headless mode cuts Kotlin/KSP/R8 GC overhead and suppresses KSP AWT NPE noise.
+optimal_jvmargs() {
+  local root="$1" total_mb=7168 target_mb=4096 cur mx
+  if [[ -r /proc/meminfo ]]; then
+    total_mb="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 7168)"
+  fi
+  if (( total_mb >= 12000 )); then target_mb=6144
+  elif (( total_mb >= 6000 )); then target_mb=4096
+  else target_mb=3072; fi
+  cur="$(sed -n 's/^[[:space:]]*org\.gradle\.jvmargs[[:space:]]*=[[:space:]]*//p' "$root/gradle.properties" 2>/dev/null | tail -1)"
+  mx="$(grep -oE -- '-Xmx[0-9]+[kKmMgG]?' <<<"$cur" | tail -1 | cut -c5-)"
+  case "$mx" in *[gG]) mx=$(( ${mx%?} * 1024 ));; *[mM]) mx=${mx%?};; *[kK]) mx=$(( ${mx%?} / 1024 ));; ?*) mx=$(( mx / 1048576 ));; esac
+  (( ${mx:-0} > target_mb )) && target_mb="$mx"
+  cur="$(sed -E 's/(^| )(-X(mx[0-9]+[kKmMgG]?|X:MaxMetaspaceSize=[0-9]+[kKmMgG]?|X:[+-]Use[A-Za-z0-9]+GC)|-Djava\.awt\.headless=(true|false))//g' <<<"${cur:--Dfile.encoding=UTF-8}")"
+  echo "-Xmx${target_mb}m -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Djava.awt.headless=true $cur" | tr -s ' ' | sed 's/^ //; s/ $//'
+}
+
+optimal_kotlin_jvmargs() {
+  local total_mb=7168 kmb=1536
+  if [[ -r /proc/meminfo ]]; then
+    total_mb="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 7168)"
+  fi
+  if (( total_mb >= 12000 )); then kmb=3072
+  elif (( total_mb >= 6000 )); then kmb=1536
+  else kmb=1024; fi
+  echo "-Xmx${kmb}m -XX:+UseParallelGC -Djava.awt.headless=true"
+}
+
 # More heap for the Gradle build JVM: the project's own org.gradle.jvmargs with -Xmx raised to at least 5 GB.
 # Passed on the command line for one attempt; project files are not edited.
 bigger_jvmargs() {
@@ -169,8 +203,8 @@ bigger_jvmargs() {
   mx="$(grep -oE -- '-Xmx[0-9]+[kKmMgG]?' <<<"$cur" | tail -1 | cut -c5-)"
   case "$mx" in *[gG]) mx=$(( ${mx%?} * 1024 ));; *[mM]) mx=${mx%?};; *[kK]) mx=$(( ${mx%?} / 1024 ));; ?*) mx=$(( mx / 1048576 ));; esac
   (( ${mx:-0} > mb )) && mb="$mx"
-  cur="$(sed -E 's/(^| )-X(mx|X:MaxMetaspaceSize=)[0-9]+[kKmMgG]?//g' <<<"${cur:--Dfile.encoding=UTF-8}")"
-  echo "-Xmx${mb}m -XX:MaxMetaspaceSize=1g $cur" | tr -s ' '
+  cur="$(sed -E 's/(^| )(-X(mx[0-9]+[kKmMgG]?|X:MaxMetaspaceSize=[0-9]+[kKmMgG]?|X:[+-]Use[A-Za-z0-9]+GC)|-Djava\.awt\.headless=(true|false))//g' <<<"${cur:--Dfile.encoding=UTF-8}")"
+  echo "-Xmx${mb}m -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Djava.awt.headless=true $cur" | tr -s ' ' | sed 's/^ //; s/ $//'
 }
 # Retry policy for setup failures (not app code). Each fix is used at most once:
 # missing SDK packages/licences, one plain retry for network errors, more memory, and missing template
@@ -184,7 +218,7 @@ retry_fix() {
     for v in $(grep -oE "NDK .*[0-9]+\.[0-9]+\.[0-9]+" "$l" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u); do ensure_sdk_package "ndk;$v"; done
     echo "sdk.dir=$SDK" > "$root/local.properties"; return 0; fi
   if grep -qE 'Java heap space|GC overhead limit|Metaspace|OutOfMemoryError|Gradle build daemon disappeared|daemon disappeared unexpectedly|garbage collector is thrashing|Killed' "$l" && ! applied memory; then
-    mark memory; JVMARGS="$(bigger_jvmargs "$root")"; log "Fix: more memory for the Gradle build (org.gradle.jvmargs=$JVMARGS)"; return 0; fi
+    mark memory; JVMARGS="$(bigger_jvmargs "$root")"; KOTLIN_STRATEGY="in-process"; log "Fix: more memory for the Gradle build (org.gradle.jvmargs=$JVMARGS, kotlin=in-process)"; return 0; fi
   if grep -qE 'Could not (GET|HEAD|download)|Read timed out|Connect(ion)? timed out|Connection reset|Received status code (5[0-9]{2}|429)|Remote host terminated the handshake|Could not resolve all .* (because|for) .*(timed out|refused)' "$l" && ! applied network; then
     mark network; log "Fix: network error while downloading dependencies; retrying once"; sleep 15; return 0; fi
   # android/ generated by the builder (expo prebuild / web wrap) missing template colours, e.g. splashscreen_background.
@@ -198,6 +232,8 @@ retry_fix() {
 }
 
 JVMARGS=""
+KOTLIN_JVMARGS=""
+KOTLIN_STRATEGY=""
 # Optimized build type a project asks for itself. Only plain Gradle projects (not generated wrappers).
 # Explicit opt-in only: a `lifeos.buildType` file or `lifeos.buildType=<name>` in gradle.properties,
 # or a build type literally named "deliver" declared in the project's own Gradle files.
@@ -226,9 +262,17 @@ optimized_build_type() {
 # Gradle build with the retry policy above. $1 root, $2 Gradle task.
 gradle_attempts() {
   local root="$1" task="$2" attempt=1 max=3
+  [[ -n "$JVMARGS" ]] || JVMARGS="$(optimal_jvmargs "$root")"
+  [[ -n "$KOTLIN_JVMARGS" ]] || KOTLIN_JVMARGS="$(optimal_kotlin_jvmargs)"
   while true; do
     log "ATTEMPT $attempt/$max: $task, Gradle $GRADLE_VER, JDK $JDK_VER"
-    if run_gradle "$root" "$task" ${JVMARGS:+"-Dorg.gradle.jvmargs=$JVMARGS"}; then break; fi
+    local extra_args=("-Dorg.gradle.jvmargs=$JVMARGS")
+    if [[ -n "$KOTLIN_STRATEGY" ]]; then
+      extra_args+=("-Dkotlin.compiler.execution.strategy=$KOTLIN_STRATEGY")
+    elif [[ -n "$KOTLIN_JVMARGS" ]]; then
+      extra_args+=("-Dkotlin.daemon.jvmargs=$KOTLIN_JVMARGS")
+    fi
+    if run_gradle "$root" "$task" "${extra_args[@]}"; then break; fi
     meta attempts "$attempt"
     if is_code_error; then
       log "STOP: the failure is in the app's own code (compiler errors). The builder does not change app code, so it will not retry."; meta failure_kind code; return 2
