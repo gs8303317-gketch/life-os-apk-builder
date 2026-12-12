@@ -14,7 +14,7 @@
 
 | Workflow | File | Triggers | Pipeline Steps |
 | :--- | :--- | :--- | :--- |
-| **Build APK** | `build.yml` | Manual / Life OS API | Check inputs -> Free disk space -> Restore Gradle caches -> Restore Flutter caches -> Build (unsigned) -> Hand over to signing |
+| **Build APK** | `build.yml` | Manual / Life OS API | Check inputs -> Free disk space (if low) -> Restore Gradle caches -> Build (unsigned) -> Hand over to signing -> Prune Gradle cache |
 | **Script Quality Gate** | `script-quality-gate.yml` | Pull Request, Manual / Life OS API | Checkout code -> Check Bash syntax & ShellCheck errors -> Check Python syntax |
 | **Self-test** | `selftest.yml` | Push to main, Manual / Life OS API | Unit tests -> Free disk space -> Cache group -> Restore dependency caches -> Build ${{ matrix.fixture }} -> Save dependency caches |
 | **Sync Setup Docs** | `sync-setup-docs.yml` | Push to main, Manual / Life OS API | Checkout main -> Generate docs/GITHUB_SETUP.md -> Commit updated guide if changed |
