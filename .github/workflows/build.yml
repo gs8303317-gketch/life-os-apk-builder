@@ -16,6 +16,11 @@ on:
         description: Token Life OS made for this build (works only while it runs)
         required: false
         type: string
+      fast_r8:
+        description: Skip heavy R8 bytecode optimization (-dontoptimize) for faster release builds
+        required: false
+        default: 'true'
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -28,6 +33,7 @@ jobs:
     env:
       LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
       BUILD_ID: ${{ inputs.build_id }}
+      LIFEOS_FAST_R8: ${{ inputs.fast_r8 || 'true' }}
     steps:
       # The token is read from the event file and masked before any step can print it in its env list.
       - name: Check inputs
