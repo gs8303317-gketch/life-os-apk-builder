@@ -9,7 +9,10 @@ set -euo pipefail
 SRC_ZIP="$1"; OUT_APK="$2"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"; [[ -d "$SDK" ]] || { echo "Android SDK not found" >&2; exit 1; }
 export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK"
-WORK="$(mktemp -d)"; SRC="$WORK/src"; mkdir -p "$SRC"
+# Deterministic workspace path improves Gradle build-cache and configuration-cache hit rates across CI runs.
+WORK="${RUNNER_TEMP:-/tmp}/lifeos-work"
+rm -rf "$WORK"
+SRC="$WORK/src"; mkdir -p "$SRC"
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 meta() { [[ -n "${OUT_META:-}" ]] && printf '%s=%s\n' "$1" "$(tr '\n\r' '  ' <<<"$2" | sed 's/ *$//')" >> "$OUT_META" || true; }
 log() { echo "==> $*"; }
@@ -149,9 +152,13 @@ allprojects {
     extensions.getByName("androidComponents").finalizeDsl { ext ->
       ["release", System.getenv("LIFEOS_BUILD_TYPE")].findAll { it }.unique().each { n ->
         def bt = ext.buildTypes.findByName(n)
-        if (bt != null) bt.signingConfig = null
+        if (bt != null) {
+          bt.signingConfig = null
+          try { bt.vcsInfo.include = false } catch (Throwable ignored) {}
+        }
       }
       try { ext.lint.checkReleaseBuilds = false; ext.lint.abortOnError = false } catch (Throwable ignored) {}
+      try { ext.dependenciesInfo.includeInApk = false; ext.dependenciesInfo.includeInBundle = false } catch (Throwable ignored) {}
     }
   }
 }
@@ -191,7 +198,7 @@ allprojects {
 GR
   log "App details: package id $LIFEOS_PACKAGE (build copy only)"
 fi
-trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-version.gradle" "$INIT_DIR/lifeos-package.gradle"' EXIT
+trap 'rm -f "$INIT_DIR/lifeos-unsigned-release.gradle" "$INIT_DIR/lifeos-version.gradle" "$INIT_DIR/lifeos-package.gradle"; rm -rf "$WORK"' EXIT
 
 source "$TOOLS_DIR/toolchain.sh"
 source "$TOOLS_DIR/selfheal.sh"
