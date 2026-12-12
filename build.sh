@@ -155,6 +155,14 @@ allprojects {
         if (bt != null) {
           bt.signingConfig = null
           try { bt.vcsInfo.include = false } catch (Throwable ignored) {}
+          try {
+            if (bt.minifyEnabled) {
+              def fastR8 = new File(System.getProperty("java.io.tmpdir"), "lifeos-fast-r8.pro")
+              if (!fastR8.exists()) fastR8.text = "-dontoptimize\n"
+              bt.proguardFiles.add(fastR8)
+              println "Life OS fast R8: -dontoptimize enabled for " + n
+            }
+          } catch (Throwable ignored) {}
         }
       }
       try { ext.lint.checkReleaseBuilds = false; ext.lint.abortOnError = false } catch (Throwable ignored) {}
@@ -166,21 +174,16 @@ GR
 # Auto version: versionCode = max(project's own, last Life OS build + 1) so updates install over the old APK.
 # Applied only to the build in memory (Gradle init script); the project files are not changed.
 MIN_VC="${LIFEOS_MIN_VERSION_CODE:-1}"; [[ "$MIN_VC" =~ ^[0-9]{1,10}$ ]] || MIN_VC=1
-cat > "$INIT_DIR/lifeos-version.gradle" <<GR
-def lifeosMinCode = ${MIN_VC}
+cat > "$INIT_DIR/lifeos-version.gradle" <<'GR'
 allprojects {
   pluginManager.withPlugin("com.android.application") {
-    def bump = { ext ->
+    def ensureVersion = { ext ->
       def dc = ext.defaultConfig
-      int code = Math.max((dc.versionCode ?: 1) as int, lifeosMinCode)
-      ext.productFlavors.each { f -> if (f.versionCode != null) code = Math.max(code, f.versionCode as int) }
-      dc.versionCode = code
-      ext.productFlavors.each { f -> if (f.versionCode != null) f.versionCode = code }
+      if (!dc.versionCode) dc.versionCode = 1
       if (!dc.versionName) dc.versionName = "1.0"
-      println "Life OS version: versionCode " + code + ", versionName " + dc.versionName
     }
     def ac = extensions.findByName("androidComponents")
-    if (ac != null) ac.finalizeDsl { ext -> bump(ext) } else afterEvaluate { bump(extensions.getByName("android")) }
+    if (ac != null) ac.finalizeDsl { ext -> ensureVersion(ext) } else afterEvaluate { ensureVersion(extensions.getByName("android")) }
   }
 }
 GR
