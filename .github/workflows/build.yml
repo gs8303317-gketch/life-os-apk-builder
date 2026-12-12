@@ -40,7 +40,7 @@ jobs:
       - name: Free disk space (if low)
         run: |
           avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
-          if (( ${avail_gb:-0} < 16 )); then
+          if (( ${avail_gb:-0} < 10 )); then
             sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
           else
             echo "Skipping disk cleanup (${avail_gb} GB already free)"
