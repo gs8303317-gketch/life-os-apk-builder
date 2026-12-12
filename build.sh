@@ -157,10 +157,15 @@ allprojects {
           try { bt.vcsInfo.include = false } catch (Throwable ignored) {}
           try {
             if (bt.minifyEnabled) {
-              def fastR8 = new File(System.getProperty("java.io.tmpdir"), "lifeos-fast-r8.pro")
-              if (!fastR8.exists()) fastR8.text = "-dontoptimize\n"
-              bt.proguardFiles.add(fastR8)
-              println "Life OS fast R8: -dontoptimize enabled for " + n
+           def fastR8Enabled = (System.getenv("LIFEOS_FAST_R8") ?: "true").toLowerCase() != "false"
+                    if (fastR8Enabled) {
+                        def fastR8 = new File(System.getProperty("java.io.tmpdir"), "lifeos-fast-r8.pro")
+                        if (!fastR8.exists()) fastR8.text = "-dontoptimize\n"
+                        bt.proguardFiles.add(fastR8)
+                        println "Life OS fast R8: -dontoptimize enabled for " + n
+                    } else {
+                        println "Life OS full R8: optimization enabled for " + n
+                    }
             }
           } catch (Throwable ignored) {}
         }
