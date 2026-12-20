@@ -4,6 +4,7 @@
 # Signs with the test key in this folder (never a real app key).
 set -uo pipefail
 NAME="$1"; ENGINE="$(cd "$2" && pwd)"; OUT="$(mkdir -p "$3" && cd "$3" && pwd)"
+[[ "$NAME" =~ ^[a-z0-9]+$ ]] || { echo "Invalid fixture name: $NAME" >&2; exit 2; }
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; FIX="$HERE/fixtures"
 GITHUB_FIXTURE="${GITHUB_FIXTURE:-android/architecture-samples@ee66e1526b84c026615df032c705842b7d2a521f}"
 WORK="$(mktemp -d)"; SRC="$WORK/source.zip"; LOG="$OUT/build.log"; META="$WORK/meta"; : > "$META"
@@ -13,7 +14,7 @@ case "$NAME" in
   memory) # The kotlin project with far too little Gradle heap: checks the memory retry.
      cp -r "$FIX/kotlin" "$WORK/memory" && sed -i 's/-Xmx2g/-Xmx64m -XX:MaxMetaspaceSize=96m/' "$WORK/memory/gradle.properties"
      FIXDIR="$WORK/memory";;
-  github) curl -fsSL --retry 3 -o "$SRC" "https://codeload.github.com/${GITHUB_FIXTURE%@*}/zip/${GITHUB_FIXTURE#*@}";;
+  github) curl -fsSL --proto '=https' --connect-timeout 30 --max-time 300 --retry 3 -o "$SRC" "https://codeload.github.com/${GITHUB_FIXTURE%@*}/zip/${GITHUB_FIXTURE#*@}";;
   *) [[ -d "$FIX/$NAME" ]] || { echo "Unknown fixture $NAME" >&2; exit 2; }; FIXDIR="$FIX/$NAME";;
 esac
 if [[ -n "${FIXDIR:-}" ]]; then

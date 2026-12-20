@@ -9,10 +9,15 @@ set -euo pipefail
 SRC_ZIP="$1"; OUT_APK="$2"
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"; [[ -d "$SDK" ]] || { echo "Android SDK not found" >&2; exit 1; }
 export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK"
-# Deterministic workspace path improves Gradle build-cache and configuration-cache hit rates across CI runs.
-WORK="${RUNNER_TEMP:-/tmp}/lifeos-work"
-rm -rf "$WORK"
-SRC="$WORK/src"; mkdir -p "$SRC"
+# Deterministic workspace path improves Gradle build-cache hit rates in CI; use mktemp locally.
+if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  WORK="$RUNNER_TEMP/lifeos-work"
+  rm -rf "$WORK"
+  SRC="$WORK/src"; mkdir -p "$SRC"
+else
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/lifeos-work.XXXXXX")"
+  SRC="$WORK/src"; mkdir -p "$SRC"
+fi
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 meta() { [[ -n "${OUT_META:-}" ]] && printf '%s=%s\n' "$1" "$(tr '\n\r' '  ' <<<"$2" | sed 's/ *$//')" >> "$OUT_META" || true; }
 log() { echo "==> $*"; }
@@ -39,14 +44,14 @@ def check_space(unpacked):
         raise SystemExit(f"==> TOO BIG: This project needs about {need / GB:.1f} GB of space to build (its files unpack to {unpacked / GB:.1f} GB), but the build machine has {free / GB:.1f} GB. Remove files the app does not need (for example build folders, node_modules or large videos) and try again.")
 
 def unpack_zip():
-    z = zipfile.ZipFile(src)
-    check_space(sum(i.file_size for i in z.infolist()))
-    for i in z.infolist():
-        if not inside(i.filename): raise SystemExit(f"Unsafe path in zip: {i.filename}")
-        if stat.S_ISLNK(i.external_attr >> 16): continue
-        z.extract(i, dest)
-        mode = (i.external_attr >> 16) & 0o777
-        if mode and not i.is_dir(): os.chmod(os.path.join(dest, i.filename), mode | 0o600)
+    with zipfile.ZipFile(src) as z:
+        check_space(sum(i.file_size for i in z.infolist()))
+        for i in z.infolist():
+            if not inside(i.filename): raise SystemExit(f"Unsafe path in zip: {i.filename}")
+            if stat.S_ISLNK(i.external_attr >> 16): continue
+            z.extract(i, dest)
+            mode = (i.external_attr >> 16) & 0o777
+            if mode and not i.is_dir(): os.chmod(os.path.join(dest, i.filename), mode | 0o600)
 
 def unpack_tar():
     with tarfile.open(src, "r:*") as t:
@@ -62,18 +67,42 @@ def unpack_7z(kind):
     tool = next((t for t in ("7zz", "7z", "7za") if shutil.which(t)), None)
     if not tool: raise SystemExit(f"==> UNSUPPORTED ARCHIVE: The build machine cannot open .{kind} files. Upload the project as a .zip instead.")
     # -p stops a password prompt: password-protected archives fail with a clear message instead of waiting.
-    run = lambda *a: subprocess.run([tool, *a, "-pLIFEOS-NO-PASSWORD", "-bd", src], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    run = lambda *a: subprocess.run([tool, *a, "-pLIFEOS-NO-PASSWORD", "-bd", "--", src], stdin=subprocess.DEVNULL, capture_output=True, text=True)
     locked = lambda r: "wrong password" in (r.stderr + r.stdout).lower()
     listing = run("l", "-slt", "-ba")
     if listing.returncode != 0:
         if locked(listing): raise SystemExit("==> PASSWORD ARCHIVE: This archive is password-protected. Upload it without a password.")
         raise SystemExit(f"==> BAD ARCHIVE: The .{kind} file could not be read. It may be damaged; create it again or upload a .zip.")
-    sizes = [int(l.split("=", 1)[1]) for l in listing.stdout.splitlines() if l.startswith("Size = ") and l.split("=", 1)[1].strip().isdigit()]
-    check_space(sum(sizes))
+    entries = []
+    cur = {}
+    for line in listing.stdout.splitlines() + [""]:
+        if not line.strip():
+            if cur:
+                entries.append(cur)
+                cur = {}
+        elif " = " in line:
+            k, v = line.split(" = ", 1)
+            cur[k.strip()] = v.strip()
+    unsafe_links = []
+    total_size = 0
+    for e in entries:
+        path = e.get("Path", "")
+        if path and not inside(path):
+            raise SystemExit(f"Unsafe path in archive: {path}")
+        mode = e.get("Mode", "")
+        attrs = e.get("Attributes", "")
+        if mode.startswith("l") or attrs.startswith("l") or e.get("Symbolic Link"):
+            unsafe_links.append(path)
+        sz = e.get("Size", "")
+        if sz.isdigit():
+            total_size += int(sz)
+    if unsafe_links:
+        raise SystemExit(f"==> UNSAFE ARCHIVE: Archive contains symbolic links ({unsafe_links[0]}). Remove symlinks and upload again.")
+    check_space(total_size)
     out = run("x", "-y", f"-o{dest}")
     errors = [l for l in (out.stderr + out.stdout).splitlines() if l.startswith("ERROR:")]
     # 7-Zip refuses links that point outside the project and leaves an empty file in their place: remove it.
-    ignored = [l.split(" : ")[1] for l in errors if "Dangerous link path was ignored" in l and l.count(" : ") >= 2]
+    ignored = [l.split(" : ", 2)[1] for l in errors if "Dangerous link path was ignored" in l and l.count(" : ") >= 2]
     if out.returncode != 0 and (locked(out) or len(ignored) != len(errors) or not errors):
         if locked(out): raise SystemExit("==> PASSWORD ARCHIVE: This archive is password-protected. Upload it without a password.")
         raise SystemExit(f"==> BAD ARCHIVE: The .{kind} file could not be unpacked. It may be damaged; create it again or upload a .zip.")
@@ -149,7 +178,8 @@ INIT_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"; mkdir -p "$INIT_DIR"
 cat > "$INIT_DIR/lifeos-unsigned-release.gradle" <<'GR'
 allprojects {
   pluginManager.withPlugin("com.android.application") {
-    extensions.getByName("androidComponents").finalizeDsl { ext ->
+    def ac = extensions.findByName("androidComponents")
+    if (ac != null) ac.finalizeDsl { ext ->
       ["release", System.getenv("LIFEOS_BUILD_TYPE")].findAll { it }.unique().each { n ->
         def bt = ext.buildTypes.findByName(n)
         if (bt != null) {
@@ -157,15 +187,17 @@ allprojects {
           try { bt.vcsInfo.include = false } catch (Throwable ignored) {}
           try {
             if (bt.minifyEnabled) {
-           def fastR8Enabled = (System.getenv("LIFEOS_FAST_R8") ?: "true").toLowerCase() != "false"
-                    if (fastR8Enabled) {
-                        def fastR8 = new File(System.getProperty("java.io.tmpdir"), "lifeos-fast-r8.pro")
-                        if (!fastR8.exists()) fastR8.text = "-dontoptimize\n"
-                        bt.proguardFiles.add(fastR8)
-                        println "Life OS fast R8: -dontoptimize enabled for " + n
-                    } else {
-                        println "Life OS full R8: optimization enabled for " + n
-                    }
+              def rawFast = (System.getenv("LIFEOS_FAST_R8") ?: "true").trim().toLowerCase()
+              def fastR8Enabled = !["false", "0", "no", "off"].contains(rawFast)
+              if (fastR8Enabled) {
+                def workDir = System.getenv("LIFEOS_WORK_DIR") ?: System.getProperty("java.io.tmpdir")
+                def fastR8 = new File(workDir, "lifeos-fast-r8.pro")
+                fastR8.text = "-dontoptimize\n"
+                bt.proguardFiles.add(fastR8)
+                println "Life OS fast R8: -dontoptimize enabled for " + n
+              } else {
+                println "Life OS full R8: optimization enabled for " + n
+              }
             }
           } catch (Throwable ignored) {}
         }
@@ -178,13 +210,21 @@ allprojects {
 GR
 # Auto version: versionCode = max(project's own, last Life OS build + 1) so updates install over the old APK.
 # Applied only to the build in memory (Gradle init script); the project files are not changed.
-MIN_VC="${LIFEOS_MIN_VERSION_CODE:-1}"; [[ "$MIN_VC" =~ ^[0-9]{1,10}$ ]] || MIN_VC=1
+MIN_VC="${LIFEOS_MIN_VERSION_CODE:-1}"
+if [[ ! "$MIN_VC" =~ ^[0-9]{1,10}$ ]] || (( 10#$MIN_VC < 1 || 10#$MIN_VC > 2147483647 )); then MIN_VC=1; fi
+export LIFEOS_WORK_DIR="$WORK"
+export LIFEOS_MIN_VERSION_CODE_SAFE="$MIN_VC"
 cat > "$INIT_DIR/lifeos-version.gradle" <<'GR'
 allprojects {
   pluginManager.withPlugin("com.android.application") {
     def ensureVersion = { ext ->
       def dc = ext.defaultConfig
-      if (!dc.versionCode) dc.versionCode = 1
+      def minRaw = (System.getenv("LIFEOS_MIN_VERSION_CODE_SAFE") ?: "1").trim()
+      int minCode = 1
+      try { minCode = Integer.parseInt(minRaw) } catch (Throwable ignored) { minCode = 1 }
+      if (minCode < 1) minCode = 1
+      def cur = dc.versionCode
+      if (cur == null || (cur as int) < minCode) dc.versionCode = minCode
       if (!dc.versionName) dc.versionName = "1.0"
     }
     def ac = extensions.findByName("androidComponents")
