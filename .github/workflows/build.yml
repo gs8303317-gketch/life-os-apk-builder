@@ -4,7 +4,9 @@ run-name: Build ${{ inputs.build_id }}
 #   build        runs the project's build (untrusted). Holds only this build's token from Life OS.
 #   sign         fresh machine, builder code only. Gets the key with the builder secret, signs, uploads, reports.
 #   launch-test  installs and opens the signed APK on an emulator. Holds only the build token.
-# Build jobs restore and save Gradle dependency/build caches (private single-user builder) for fast 3-4 min builds.
+# This repo is intentionally PUBLIC (free 4-vCPU runners). Security lives in workflow & code isolation:
+#   - build jobs restore ONLY trusted selftest caches (read-only; untrusted builds never save caches).
+#   - build.log is scrubbed before handoff; launch-test screenshots/logs are not published as public artifacts.
 on:
   workflow_dispatch:
     inputs:
@@ -35,14 +37,22 @@ jobs:
       BUILD_ID: ${{ inputs.build_id }}
       LIFEOS_FAST_R8: ${{ inputs.fast_r8 || 'true' }}
     steps:
-      # The token is read from the event file and masked before any step can print it in its env list.
+      # Read the token, mask it, export to GITHUB_ENV, and scrub it from GITHUB_EVENT_PATH on this VM
+      # so untrusted project build code cannot read the plaintext token from disk.
       - name: Check inputs
         run: |
-          [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]] || { echo "Invalid build id"; exit 1; }
+          [[ "$BUILD_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "Invalid build id"; exit 1; }
           RUNNER_TOKEN=$(jq -r '.inputs.runner_token // ""' "$GITHUB_EVENT_PATH")
           [[ "$RUNNER_TOKEN" =~ ^[A-Za-z0-9_-]{40,100}$ ]] || { echo "Missing build token: Life OS must send runner_token"; exit 1; }
           echo "::add-mask::$RUNNER_TOKEN"
           echo "RUNNER_TOKEN=$RUNNER_TOKEN" >> "$GITHUB_ENV"
+          if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]]; then
+            tmp_ev="$(mktemp)"
+            if jq 'if .inputs then .inputs.runner_token = "" else . end' "$GITHUB_EVENT_PATH" > "$tmp_ev"; then
+              cat "$tmp_ev" > "$GITHUB_EVENT_PATH"
+            fi
+            rm -f "$tmp_ev"
+          fi
       - name: Free disk space (if low)
         run: |
           avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
@@ -62,6 +72,7 @@ jobs:
             11
             21
             17
+      # Restore-only from trusted selftest.yml caches on main (prevents cross-build cache poisoning).
       - name: Restore Gradle caches
         id: gradle-cache
         uses: actions/cache/restore@v5
@@ -73,16 +84,14 @@ jobs:
             ~/.gradle/caches/jars-*
             ~/.gradle/wrapper
             ~/.gradle/lifeos-dists
-            ~/.cache/lifeos-wrapper-checksums.txt
-          key: lifeos-build-v4-gradle-${{ github.run_id }}
+          key: lifeos-deps-v3-gradle-${{ github.sha }}
           restore-keys: |
-            lifeos-build-v4-gradle-
-            lifeos-deps-v3-gradle-${{ github.sha }}
             lifeos-deps-v3-gradle-
       - name: Build (unsigned)
         env:
           OUT: ${{ runner.temp }}/out
         run: bash runner.sh
+      # Required job-to-job handoff (build -> sign) with minimum retention; build.log is scrubbed first.
       - name: Hand over to signing
         if: always()
         uses: actions/upload-artifact@v4
@@ -95,25 +104,6 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
           compression-level: 1
-      - name: Prune Gradle cache
-        if: success()
-        run: |
-          rm -f ~/.gradle/caches/modules-2/modules-2.lock ~/.gradle/caches/*/fileHashes/fileHashes.lock ~/.gradle/caches/*/gc.properties ~/.gradle/caches/transforms-*/transforms-*.lock 2>/dev/null || true
-          find ~/.gradle/caches/build-cache-1 -type f -mtime +7 -delete 2>/dev/null || true
-      - name: Save Gradle caches
-        if: success()
-        continue-on-error: true
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/caches/transforms-*
-            ~/.gradle/caches/build-cache-1
-            ~/.gradle/caches/jars-*
-            ~/.gradle/wrapper
-            ~/.gradle/lifeos-dists
-            ~/.cache/lifeos-wrapper-checksums.txt
-          key: lifeos-build-v4-gradle-${{ github.run_id }}
 
   sign:
     needs: build
@@ -156,9 +146,10 @@ jobs:
       - name: Report failure
         if: failure() || cancelled()
         run: |
-          [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]] || exit 0
+          [[ -f "$RUNNER_TEMP/sign-reported" ]] && exit 0
+          [[ "$BUILD_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 0
           jq -n --arg id "$BUILD_ID" '{action:"finish",build_id:$id,status:"failed",error:"The build runner stopped unexpectedly."}' |
-            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
+            curl -fsS --proto '=https' --connect-timeout 30 --max-time 60 -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
 
   # Launch test on an emulator. Builder-side problems never fail the build: retry once, else "skipped".
   launch-test:
@@ -170,11 +161,21 @@ jobs:
       LIFEOS_URL: ${{ secrets.LIFEOS_URL }}
       BUILD_ID: ${{ inputs.build_id }}
     steps:
-      - run: |
+      - name: Check inputs
+        run: |
+          [[ "$BUILD_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "Invalid build id"; exit 1; }
           RUNNER_TOKEN=$(jq -r '.inputs.runner_token // ""' "$GITHUB_EVENT_PATH")
+          [[ "$RUNNER_TOKEN" =~ ^[A-Za-z0-9_-]{40,100}$ ]] || { echo "Missing build token"; exit 1; }
           echo "::add-mask::$RUNNER_TOKEN"
           echo "RUNNER_TOKEN=$RUNNER_TOKEN" >> "$GITHUB_ENV"
           echo "LIFEOS_SMOKE_APK=$RUNNER_TEMP/smoke/app.apk" >> "$GITHUB_ENV"
+          if [[ -n "${GITHUB_EVENT_PATH:-}" && -f "$GITHUB_EVENT_PATH" ]]; then
+            tmp_ev="$(mktemp)"
+            if jq 'if .inputs then .inputs.runner_token = "" else . end' "$GITHUB_EVENT_PATH" > "$tmp_ev"; then
+              cat "$tmp_ev" > "$GITHUB_EVENT_PATH"
+            fi
+            rm -f "$tmp_ev"
+          fi
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -249,14 +250,6 @@ jobs:
         run: |
           [[ -f "$RUNNER_TEMP/smoke/reported" ]] && exit 0
           jq -n --arg id "$BUILD_ID" '{action:"smoke",build_id:$id,result:"skipped",detail:"The test device did not start. This is not a problem with your app."}' |
-            curl -fsS -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $BUILDER_SECRET" -H "Content-Type: application/json" --data-binary @- || true
-      - name: Keep launch test files
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: launch-test
-          path: |
-            ${{ runner.temp }}/smoke/launch.png
-            ${{ runner.temp }}/smoke/logcat.txt
-          retention-days: 7
-          if-no-files-found: ignore
+            curl -fsS --proto '=https' --connect-timeout 30 --max-time 60 -X POST "${LIFEOS_URL%/}/api/apk-builds/runner" -H "Authorization: Bearer $RUNNER_TOKEN" -H "Content-Type: application/json" --data-binary @- || true
+      # Public repo: do NOT upload launch.png or unscrubbed logcat.txt as GitHub Actions artifacts.
+      # smoke.sh already sends the screenshot directly to private R2 and reports crash stacks to Life OS.

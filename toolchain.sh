@@ -23,8 +23,9 @@ compile_sdk() {
 gradle_pick_for_agp() {   # a well-tested patch release in the compatible line
   case "$1" in
     4.*|3.*) echo 6.9.4;; 7.0*|7.1*|7.2*|7.3*|7.4*) echo 7.6.4;;
+    8.1[1-3]*) echo 8.14.3;; 8.10*|8.9*) echo 8.11.1;;
     8.0*|8.1*) echo 8.0.2;; 8.2*) echo 8.2.1;; 8.3*) echo 8.4;; 8.4*) echo 8.6;; 8.5*|8.6*) echo 8.7;;
-    8.7*) echo 8.9;; 8.8*) echo 8.10.2;; 8.9*|8.10*) echo 8.11.1;; 8.1[1-3]*) echo 8.14.3;;
+    8.7*) echo 8.9;; 8.8*) echo 8.10.2;;
     9.0*|9.1*) echo 9.1.0;; 9.*) echo 9.3.1;; *) echo 8.10.2;;
   esac
 }
@@ -61,8 +62,8 @@ gradle_dist() {   # download (cached) and print the gradle binary for version $1
   [[ "$v" =~ ^[0-9]+(\.[0-9]+){1,2}(-rc-[0-9]+)?$ ]] || { log >&2 "Unknown Gradle version '$v'"; return 1; }
   if [[ ! -x "$base/gradle-$v/bin/gradle" ]]; then
     local url="https:""//services.gradle.org/distributions/gradle-$v-bin.zip" want
-    want="$(net_retry curl -fsSL "$url.sha256" | tr -d ' \r\n')" && [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { log >&2 "Could not get the checksum of Gradle $v"; return 1; }
-    net_retry curl -fsSL -o "$base/gradle-$v.zip" "$url" >&2 || return 1
+    want="$(net_retry curl -fsSL --proto '=https' --connect-timeout 20 --max-time 60 "$url.sha256" | tr -d ' \r\n')" && [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { log >&2 "Could not get the checksum of Gradle $v"; return 1; }
+    net_retry curl -fsSL --proto '=https' --connect-timeout 20 --max-time 300 -o "$base/gradle-$v.zip" "$url" >&2 || return 1
     echo "$want  $base/gradle-$v.zip" | sha256sum -c --quiet - >&2 || { rm -f "$base/gradle-$v.zip"; log >&2 "Gradle $v download did not match its published checksum"; return 1; }
     unzip -qo "$base/gradle-$v.zip" -d "$base" >&2 && rm -f "$base/gradle-$v.zip"
   fi
@@ -70,18 +71,13 @@ gradle_dist() {   # download (cached) and print the gradle binary for version $1
 }
 
 # True when the project's gradle-wrapper.jar matches Gradle's official published SHA-256.
-# Verified checksums are cached locally so subsequent builds validate instantaneously.
+# Never stores checksums in a cross-build cache so untrusted builds cannot bypass verification.
 wrapper_jar_official() {
-  local jar="$1" wv="${2:-}" sum cache="$HOME/.cache/lifeos-wrapper-checksums.txt" want=""
+  local jar="$1" wv="${2:-}" sum want=""
   sum="$(sha256sum "$jar" | cut -d' ' -f1)"
-  if [[ -f "$cache" ]] && grep -Fxq "$sum" "$cache" 2>/dev/null; then
-    return 0
-  fi
   if [[ -n "$wv" && "$wv" =~ ^[0-9]+(\.[0-9]+){1,2}(-rc-[0-9]+)?$ ]]; then
-    want="$(curl -fsSL --connect-timeout 10 --max-time 15 "https:""//services.gradle.org/distributions/gradle-${wv}-wrapper.jar.sha256" 2>/dev/null | tr -d ' \r\n')" || want=""
+    want="$(curl -fsSL --proto '=https' --connect-timeout 10 --max-time 15 "https:""//services.gradle.org/distributions/gradle-${wv}-wrapper.jar.sha256" 2>/dev/null | tr -d ' \r\n')" || want=""
     if [[ "$want" =~ ^[0-9a-f]{64}$ && "$want" == "$sum" ]]; then
-      mkdir -p "$(dirname "$cache")"
-      echo "$sum" >> "$cache"
       return 0
     fi
   fi

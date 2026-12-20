@@ -112,8 +112,13 @@ free_disk() {
 
 # ---- Flutter --------------------------------------------------------------
 use_flutter() {
-  local v="$1" dir="$HOME/.cache/lifeos-flutter/$1"
-  if [[ ! -x "$dir/bin/flutter" ]]; then rm -rf "$dir"; net_retry git clone -q --depth 1 -b "$v" https://github.com/flutter/flutter.git "$dir" || { log "Flutter $v is not available"; return 1; }; fi
+  local v="$1"
+  if [[ ! "$v" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$ || "$v" == *..* ]]; then
+    log "Refusing unsafe Flutter version '$v'"
+    return 1
+  fi
+  local dir="$HOME/.cache/lifeos-flutter/$v"
+  if [[ ! -x "$dir/bin/flutter" ]]; then rm -rf "$dir"; net_retry git clone -q --depth 1 -b "$v" -- https://github.com/flutter/flutter.git "$dir" || { log "Flutter $v is not available"; return 1; }; fi
   export PATH="$dir/bin:$PATH"; hash -r; FLUTTER_VER="$v"
   flutter config --no-analytics >/dev/null 2>&1 || true
   log "Flutter $(flutter --version 2>/dev/null | head -1)"

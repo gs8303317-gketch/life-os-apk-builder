@@ -8,7 +8,7 @@ set -uo pipefail
 AUTH="${RUNNER_TOKEN:-${BUILDER_SECRET:?}}"
 API="${LIFEOS_URL%/}/api/apk-builds/runner"
 OUT="$RUNNER_TEMP/smoke"; mkdir -p "$OUT"
-call() { curl -fsS --retry 3 -X POST "$API" -H "Authorization: Bearer $AUTH" -H "Content-Type: application/json" --data-binary @-; }
+call() { curl -fsS --proto '=https' --connect-timeout 30 --max-time 60 --retry 3 -X POST "$API" -H "Authorization: Bearer $AUTH" -H "Content-Type: application/json" --data-binary @-; }
 report() {  # result detail stack [launch_ms]
   jq -n --arg id "$BUILD_ID" --arg r "$1" --arg d "$2" --arg s "${3:-}" --arg lm "${4:-}" \
     '{action:"smoke",build_id:$id,result:$r,detail:$d,stack:$s,launch_ms:($lm|tonumber? // null)}' | call >/dev/null && touch "$OUT/reported"
@@ -20,6 +20,8 @@ ACT="$(sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" <<<"$BADGE" | he
 echo "Package $PKG, launch activity ${ACT:-none}"
 [[ -n "$PKG" ]] || { report skipped "Could not read the package name from the APK."; exit 0; }
 [[ -n "$ACT" ]] || { report skipped "The app has no launcher activity, so there is nothing to open."; exit 0; }
+[[ "$PKG" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)*$ ]] || { report skipped "Package name format is not valid for the launch test."; exit 0; }
+[[ "$ACT" =~ ^[a-zA-Z0-9_.$]+$ ]] || { report skipped "Launcher activity format is not valid for the launch test."; exit 0; }
 adb wait-for-device || exit 3
 for i in $(seq 1 60); do [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break; sleep 3; done
 adb shell input keyevent 82 >/dev/null 2>&1 || true
@@ -46,23 +48,29 @@ RUNNING="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')"
 # Screenshot (best effort).
 if [[ -s "$OUT/launch.png" ]]; then
   URL="$(jq -n --arg id "$BUILD_ID" '{action:"screenshot_url",build_id:$id}' | call | jq -r '.url // empty')"
-  [[ -n "$URL" ]] && curl -fsS --retry 2 -X PUT -H "Content-Type: image/png" -T "$OUT/launch.png" "$URL" >/dev/null || true
+  [[ -n "$URL" ]] && curl -fsS --proto '=https' --connect-timeout 30 --max-time 60 --retry 2 -X PUT -H "Content-Type: image/png" -T "$OUT/launch.png" "$URL" >/dev/null || true
 fi
 LAUNCH_TXT=""
 if [[ "${LAUNCH_MS:-}" =~ ^[0-9]+$ ]] && (( LAUNCH_MS > 0 )); then
   LAUNCH_TXT=" in $(awk -v ms="$LAUNCH_MS" 'BEGIN{printf "%.1fs", ms/1000}')"
 fi
-if grep -q "Process: $PKG" <<<"$CRASH"; then
-  STACK="$(sed -n "/Process: $PKG/,\$p" <<<"$CRASH" | sed -E 's/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ [A-Z] [A-Za-z]+ *: //; s/^E\/AndroidRuntime\( *[0-9]+\): //' | grep -v '^--------- beginning' | head -45)"
+if grep -qF "Process: $PKG" <<<"$CRASH"; then
+  STACK="$(awk -v needle="Process: $PKG" 'index($0, needle) { found=1 } found { print }' <<<"$CRASH" | sed -E 's/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ [A-Z] [A-Za-z]+ *: //; s/^E\/AndroidRuntime\( *[0-9]+\): //' | grep -v '^--------- beginning' | head -45)"
   FIRST="$(grep -m1 -E '^[a-zA-Z_.$]+(Exception|Error)' <<<"$STACK" || grep -m1 -E 'Exception|Error' <<<"$STACK")"
   report crash "${FIRST:-The app stopped right after opening.}" "$STACK" "$LAUNCH_MS"
-elif grep -qE "Fatal signal [0-9]+ \(SIG[A-Z]+\).*>>> $PKG <<<|Abort message:.*$PKG" <<<"$FULL_LOG"; then
-  NATIVE="$(grep -A25 -E "Fatal signal [0-9]+ \(SIG[A-Z]+\)|>>> $PKG <<<" <<<"$FULL_LOG" | head -40)"
+elif awk -v pkg="$PKG" -v sig_pkg=">>> $PKG <<<" '
+  (index($0, sig_pkg) && /Fatal signal [0-9]+ \(SIG[A-Z]+\)/) || (index($0, "Abort message:") && index($0, pkg)) { found=1; exit }
+  END { exit !found }
+' <<<"$FULL_LOG"; then
+  NATIVE="$(awk -v pkg="$PKG" -v sig_pkg=">>> $PKG <<<" '
+    (index($0, sig_pkg) && /Fatal signal [0-9]+ \(SIG[A-Z]+\)/) || (index($0, "Abort message:") && index($0, pkg)) { found=1 }
+    found && n < 40 { print; n++ }
+  ' <<<"$FULL_LOG")"
   SIG="$(grep -m1 -oE 'Fatal signal [0-9]+ \(SIG[A-Z]+\)' <<<"$NATIVE" || true)"
   report crash "Native crash (${SIG:-signal}) right after opening." "$NATIVE" "$LAUNCH_MS"
-elif grep -q "ANR in $PKG" <<<"$FULL_LOG"; then
-  ANR="$(grep -A20 "ANR in $PKG" <<<"$FULL_LOG" | head -30)"
-  report crash "App froze (ANR — Not Responding) right after opening." "$ANR" "$LAUNCH_MS"
+elif grep -qF "ANR in $PKG" <<<"$FULL_LOG"; then
+  ANR="$(grep -F -A20 "ANR in $PKG" <<<"$FULL_LOG" | head -30)"
+  report crash "App froze (ANR - Not Responding) right after opening." "$ANR" "$LAUNCH_MS"
 elif [[ -n "$RUNNING" ]]; then
   report ok "Opened${LAUNCH_TXT} and kept running for 10 seconds." "" "$LAUNCH_MS"
 else

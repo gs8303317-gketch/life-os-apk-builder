@@ -4,9 +4,9 @@
 
 ## Repository Standards
 
-- **Visibility:** Private (`gs8303317-gketch/life-os-apk-builder`)
+- **Visibility:** Public (`gs8303317-gketch/life-os-apk-builder`, intentional for free 4-vCPU GitHub Actions runners; security enforced in workflows and scripts)
 - **Default Branch:** `main`
-- **Artifact & Log Retention:** `7 days` (protects GitHub Free 500 MB storage quota)
+- **Artifact & Log Retention:** `1 day` for job handoffs (`unsigned`/`signed`), `7 days` for self-test results; no public `launch-test` artifact uploads
 - **Branch Hygiene:** Automatically delete head branches **ON**
 - **Workflow Permissions:** Default Read-only (least privilege)
 
@@ -14,7 +14,7 @@
 
 | Workflow | File | Triggers | Pipeline Steps |
 | :--- | :--- | :--- | :--- |
-| **Build APK** | `build.yml` | Manual / Life OS API | Check inputs -> Free disk space (if low) -> Restore Gradle caches -> Build (unsigned) -> Hand over to signing -> Prune Gradle cache |
+| **Build APK** | `build.yml` | Manual / Life OS API | Check inputs -> Free disk space (if low) -> Restore Gradle caches -> Build (unsigned) -> Hand over to signing -> Sign, upload and report |
 | **Script Quality Gate** | `script-quality-gate.yml` | Pull Request, Manual / Life OS API | Checkout code -> Check Bash syntax & ShellCheck errors -> Check Python syntax |
 | **Self-test** | `selftest.yml` | Push to main, Manual / Life OS API | Unit tests -> Free disk space -> Cache group -> Restore dependency caches -> Build ${{ matrix.fixture }} -> Save dependency caches |
 | **Sync Setup Docs** | `sync-setup-docs.yml` | Push to main, Manual / Life OS API | Checkout main -> Generate docs/GITHUB_SETUP.md -> Commit updated guide if changed |

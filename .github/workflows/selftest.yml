@@ -33,7 +33,14 @@ jobs:
         run: |
           all='kotlin,aegis,script,flutter,flutter2,expo,capacitor,html,webapp,github,memory'
           [[ -z "$WANT" || "$WANT" == all ]] && WANT="$all"
-          echo "fixtures=$(jq -cn --arg w "$WANT" '$w | split(",") | map(gsub("^ +| +$"; "")) | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+          json="$(jq -cn --arg w "$WANT" --arg all "$all" '
+            ($all | split(",")) as $ok |
+            ($w | split(",") | map(gsub("^ +| +$"; "")) | map(select(length > 0))) as $req |
+            if ($req | length) == 0 then error("No fixtures selected")
+            elif ($req | all(. as $x | $ok | index($x) != null)) then $req
+            else error("Invalid fixture name")
+            end')"
+          echo "fixtures=$json" >> "$GITHUB_OUTPUT"
   unit:
     runs-on: ubuntu-24.04
     steps:
@@ -80,11 +87,15 @@ jobs:
           node-version: "22"
       - name: Cache group
         id: group
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          case "${{ matrix.fixture }}" in flutter|flutter2) g=flutter;; *) g=gradle;; esac
-          echo "key=lifeos-deps-v3-$g-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          case "$FIXTURE" in flutter|flutter2) g=flutter;; *) g=gradle;; esac
+          echo "key=lifeos-deps-v3-$g-$COMMIT_SHA" >> "$GITHUB_OUTPUT"
           # The two projects that make the caches for app builds (pushes to main only).
-          [[ "${{ github.event_name }}" == push && "${{ matrix.fixture }}" =~ ^(aegis|flutter)$ ]] && echo "save=yes" >> "$GITHUB_OUTPUT" || true
+          [[ "$EVENT_NAME" == push && "$FIXTURE" =~ ^(aegis|flutter)$ ]] && echo "save=yes" >> "$GITHUB_OUTPUT" || true
       - name: Restore dependency caches
         id: restore
         uses: actions/cache/restore@v5
@@ -99,7 +110,9 @@ jobs:
             ~/.cache/lifeos-node
           key: ${{ steps.group.outputs.key }}
       - name: Build ${{ matrix.fixture }}
-        run: bash harness/selftest/run.sh "${{ matrix.fixture }}" engine "$RUNNER_TEMP/result"
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: bash harness/selftest/run.sh "$FIXTURE" engine "$RUNNER_TEMP/result"
       - name: Save dependency caches
         if: success() && steps.group.outputs.save == 'yes' && steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
@@ -121,7 +134,7 @@ jobs:
           path: |
             ${{ runner.temp }}/result/result.json
             ${{ runner.temp }}/result/build.log
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: ignore
   report:
     needs: build

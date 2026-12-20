@@ -15,7 +15,7 @@ if [[ -f "$IN/build.log" ]]; then head -c 50000000 "$IN/build.log" > "$LOG"; els
 # known keys only, simple values only, never executed.
 declare -A M=()
 if [[ -f "$IN/meta" ]]; then
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     k="${line%%=*}"; v="${line#*=}"
     [[ "$line" == *=* && "$k" =~ ^(project_type|build_type|toolchain|attempts|extra_attempts|error)$ ]] || continue
     v="$(printf '%s' "$v" | tr -cd '[:print:]' | cut -c1-500)"; M[$k]="$v"
@@ -32,17 +32,23 @@ finish() {
   local log_url try
   for try in 1 2 3; do
     log_url="$(jq -n --arg id "$BUILD_ID" '{action:"log_url",build_id:$id}' | call 2>/dev/null | jq -r '.url // empty')"
-    [[ -n "$log_url" ]] && curl -fsS --retry 2 --retry-all-errors -X PUT -H "Content-Type: text/plain; charset=utf-8" -T "$LOG.clean" "$log_url" >/dev/null && break
+    [[ -n "$log_url" ]] && curl -fsS --proto '=https' --connect-timeout 30 --max-time 120 --retry 2 --retry-all-errors -X PUT -H "Content-Type: text/plain; charset=utf-8" -T "$LOG.clean" "$log_url" >/dev/null && break
     echo "Log upload try $try failed" >&2; sleep $(( try * 5 ))
   done
-  local tail_txt; tail_txt="$(tail -c 12000 "$LOG.clean")"
-  jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
+  local tail_txt
+  tail_txt="$(python3 -c 'import sys; b=open(sys.argv[1],"rb").read()[-12000:]; sys.stdout.write(b.decode("utf-8","ignore"))' "$LOG.clean")"
+  local attempts_total=$(( 10#${M[attempts]} + 10#${M[extra_attempts]} ))
+  if jq -n --arg id "$BUILD_ID" --arg st "$status" --arg err "$error" --arg log "$tail_txt" \
     --arg pt "${M[project_type]:-}" --arg cert "${cert_sha256:-}" --arg vn "${version_name:-}" --arg vc "${version_code:-}" --arg tc "${M[toolchain]:-}" --arg bt "${M[build_type]:-}" \
-    --arg att "$(( M[attempts] + M[extra_attempts] ))" --arg size "${APK_SIZE:-0}" --arg smk "${SMOKE:-}" \
+    --arg att "$attempts_total" --arg size "${APK_SIZE:-0}" --arg smk "${SMOKE:-}" \
     --arg min_sdk "${min_sdk:-}" --arg target_sdk "${target_sdk:-}" --arg abis "${abis:-}" --arg perms "${permissions:-}" \
-    '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,build_type:$bt,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber),min_sdk:($min_sdk|tonumber? // null),target_sdk:($target_sdk|tonumber? // null),abis:($abis|split(",")|map(select(length>0))),permissions:($perms|split(",")|map(select(length>0)))}' | call >/dev/null || true
-    }
-fail() { echo "ERROR: $1" >> "$LOG"; finish failed "$1"; exit 1; }
+    '{action:"finish",build_id:$id,status:$st,error:$err,log_tail:$log,project_type:$pt,cert_sha256:$cert,version_name:$vn,version_code:($vc|tonumber? // null),toolchain:$tc,build_type:$bt,smoke:$smk,attempts:($att|tonumber? // 1),apk_bytes:($size|tonumber),min_sdk:($min_sdk|tonumber? // null),target_sdk:($target_sdk|tonumber? // null),abis:($abis|split(",")|map(select(length>0))),permissions:($perms|split(",")|map(select(length>0)))}' | call >/dev/null; then
+    touch "$RUNNER_TEMP/sign-reported"
+    return 0
+  fi
+  return 1
+}
+fail() { echo "ERROR: $1" >> "$LOG"; finish failed "$1" || true; exit 1; }
 
 # Straight to storage: one upload for normal APKs, equal parts (each retried on its own) for large ones.
 upload_apk() {
@@ -51,19 +57,20 @@ upload_apk() {
     resp="$(jq -n --arg id "$BUILD_ID" --argjson size "$APK_SIZE" '{action:"upload_url",build_id:$id,size:$size}' | ask)"
     url="$(jq -r '.url // empty' <<<"$resp" 2>/dev/null)"; err="$(jq -r '.error // empty' <<<"$resp" 2>/dev/null)"
     [[ -n "$url" ]] || fail "${err:-Could not get an upload link.}"
-    curl -fsS --retry 5 --retry-all-errors -X PUT -H "Content-Type: application/vnd.android.package-archive" -T "$JOB/app.apk" "$url" >/dev/null || fail "Could not upload the APK."
+    curl -fsS --proto '=https' --connect-timeout 30 --max-time 600 --retry 5 --retry-all-errors -X PUT -H "Content-Type: application/vnd.android.package-archive" -T "$JOB/app.apk" "$url" >/dev/null || fail "Could not upload the APK."
     return 0
   fi
   resp="$(jq -n --arg id "$BUILD_ID" --argjson size "$APK_SIZE" '{action:"apk_multipart",build_id:$id,size:$size}' | ask)"
   err="$(jq -r '.error // empty' <<<"$resp" 2>/dev/null)"
   local ps; ps="$(jq -r '.part_size // empty' <<<"$resp" 2>/dev/null)"
-  [[ -n "$ps" ]] || fail "${err:-Could not get an upload link.}"
+  [[ "$ps" =~ ^[1-9][0-9]*$ ]] || fail "${err:-Could not get an upload link.}"
   echo "==> Uploading the APK in $(jq '.urls|length' <<<"$resp") parts" >> "$LOG"
   mkdir -p "$JOB/parts" && split -b "$ps" -d -a 5 "$JOB/app.apk" "$JOB/parts/p." || fail "Could not upload the APK."
   local i=0 f
   for f in "$JOB/parts"/p.*; do
-    url="$(jq -r ".urls[$i]" <<<"$resp")"
-    curl -fsS --retry 6 --retry-all-errors -X PUT -T "$f" "$url" >/dev/null || fail "Could not upload the APK."
+    url="$(jq -r ".urls[$i] // empty" <<<"$resp")"
+    [[ -n "$url" ]] || fail "Could not upload the APK."
+    curl -fsS --proto '=https' --connect-timeout 30 --max-time 600 --retry 6 --retry-all-errors -X PUT -T "$f" "$url" >/dev/null || fail "Could not upload the APK."
     rm -f "$f"; i=$((i + 1))
   done
   jq -n --arg id "$BUILD_ID" '{action:"apk_complete",build_id:$id}' | call >/dev/null || fail "Could not upload the APK."
@@ -81,7 +88,11 @@ sget() { jq -r ".signing$1 // empty" <<<"$SIGN"; }
 for k in .store_password .key_password; do v="$(sget "$k")"; [[ -n "$v" ]] && { echo "::add-mask::$v"; SECRETS+=("$v"); }; done
 export KS_FILE="$JOB/key.p12" KS_ALIAS="$(sget .key_alias)" KS_STORE_PASS="$(sget .store_password)" KS_KEY_PASS="$(sget .key_password)"
 if [[ "$(sget .mode)" == "existing" ]]; then
-  sget .keystore_b64 | base64 -d > "$KS_FILE" || fail "Could not read the signing key."
+  ks_b64="$(sget .keystore_b64)"
+  [[ -n "$ks_b64" ]] || fail "Could not read the signing key."
+  printf '%s' "$ks_b64" | base64 -d > "$KS_FILE" || fail "Could not read the signing key."
+  [[ -s "$KS_FILE" ]] || fail "Could not read the signing key."
+  unset ks_b64
 else
   echo "==> Creating a new signing key for this app" >> "$LOG"
   keytool -genkeypair -keystore "$KS_FILE" -storetype PKCS12 -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
@@ -104,7 +115,8 @@ if [[ -n "${SMOKE_DIR:-}" ]]; then
     echo "==> Skipping x86_64 launch test (APK is ARM-only: $abis)" >> "$LOG"
     SMOKE=skipped
   else
-    mkdir -p "$SMOKE_DIR" && cp "$JOB/app.apk" "$SMOKE_DIR/app.apk" && SMOKE=pending && [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "smoke=yes" >> "$GITHUB_OUTPUT"
+    mkdir -p "$SMOKE_DIR" && cp "$JOB/app.apk" "$SMOKE_DIR/app.apk" && SMOKE=pending
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "smoke=yes" >> "$GITHUB_OUTPUT"; fi
   fi
 fi  
-finish done
+finish done || exit 1
