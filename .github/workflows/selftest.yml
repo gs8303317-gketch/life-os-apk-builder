@@ -134,7 +134,7 @@ jobs:
           path: |
             ${{ runner.temp }}/result/result.json
             ${{ runner.temp }}/result/build.log
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: ignore
   report:
     needs: build
