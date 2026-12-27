@@ -15,7 +15,7 @@
 - **Backup Account Mode:** If Vercel/Supabase/Cloudflare plugins are not connected in this Antigravity account, skip live infra/DB actions — keep only tested code + idempotent SQL migrations (`IF NOT EXISTS`, no destructive `DROP`/`TRUNCATE`) in the PR and state that deploy/migration will run from the Main account.
 
 ## 3. Platform & End-to-End Architecture Map
-- **Vercel (`govind-life.vercel.app`, apps: `govind-apps`)**: Next.js web app + API routes (`main` auto-deploys).
+- **Vercel (`govindos.vercel.app`, apps: `govind-apps`)**: Next.js web app + API routes (`main` auto-deploys).
 - **Supabase (`ap-south-1`, `bgyyxzdartwdijqphmfw`)**: Auth, Postgres DB, RLS policies (`public.session_controls` / `single_session_enabled` **UNTOUCHABLE** without explicit confirmation).
 - **Cloudflare R2 (`life-os-media-apac`)**: File/APK/media storage (`firmware/*` objects **UNTOUCHABLE** without explicit confirmation).
 - **GitHub Actions (`gs8303317-gketch/life-os-apk-builder`, PUBLIC)**: Triggered from Obsidian Apps Studio on free 4-vCPU runner (`build` -> `sign` -> `launch-test`) and syncs status/artifacts back to `life-os`.
